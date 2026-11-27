@@ -7,10 +7,13 @@ Zero LLM calls, zero network, designed for zero false positives:
 """
 from __future__ import annotations
 
+from pathlib import Path
 import re
 from typing import Any, Callable
 
-from book_skill_common import qnorm
+from book_skill_common import ContractError, qnorm, read_json
+from production_common import SYNTH_KINDS
+import production_stages as stages
 
 # Placeholder markers: never match bare "略" (avoids false positives on 战略/策略/忽略/简略).
 _PLACEHOLDER_RE = re.compile(
@@ -864,7 +867,7 @@ def lint_stage(stage: str, result: dict[str, Any], **kwargs: Any) -> dict[str, A
         )
     if stage == "merge":
         return lint_merge(result, child_inputs=kwargs.get("child_inputs"))
-    if stage in {"synthesize", "synthesize-detail"}:
+    if stage in SYNTH_KINDS:
         return _lint_synthesis_impl(
             result,
             state=kwargs.get("state") or {},
@@ -873,6 +876,84 @@ def lint_stage(stage: str, result: dict[str, Any], **kwargs: Any) -> dict[str, A
             stage=stage,
         )
     return _report([], [])
+
+
+def build_lint_kwargs(
+    root: Path | str,
+    state: dict[str, Any],
+    tid: str,
+    kind: str,
+    packet: dict[str, Any] | None = None,
+    source_text_fn: Callable[[Path, dict[str, Any], str], str] | None = None,
+) -> dict[str, Any]:
+    """Single source of truth for assembling context kwargs passed to lint_stage()."""
+    root_path = Path(root)
+    pkt = packet if isinstance(packet, dict) else {}
+    loader = source_text_fn or stages.source_text
+    kwargs: dict[str, Any] = {"packet": pkt, "tid": tid, "root": root_path, "state": state}
+    if kind == "read":
+        src_text = (pkt.get("source_unit") or {}).get("text")
+        if src_text is None and tid in state.get("units", {}):
+            try:
+                src_text = loader(root_path, state, tid)
+            except (ContractError, OSError, KeyError):
+                src_text = ""
+        kwargs["source_text"] = src_text or ""
+        kwargs["unit_meta"] = state.get("units", {}).get(tid)
+        tpl_genres = (pkt.get("templates") or {}).get("genres")
+        if isinstance(tpl_genres, dict):
+            kwargs["genres"] = list(tpl_genres)
+        elif tid in state.get("units", {}):
+            src, _ = stages.source_meta(state, tid)
+            kwargs["genres"] = stages.genres_for(state, src)
+        else:
+            kwargs["genres"] = state.get("product", {}).get("genres")
+    elif kind == "merge":
+        child_inputs = pkt.get("inputs")
+        if not child_inputs:
+            task_info = state.get("tasks", {}).get(tid) or {}
+            child_inputs = {}
+            for dep in task_info.get("deps", []):
+                dep_task = state.get("tasks", {}).get(dep)
+                if dep_task and dep_task.get("output"):
+                    out_p = root_path / dep_task["output"]
+                    if out_p.is_file():
+                        try:
+                            child_inputs[dep] = read_json(out_p).get("result")
+                        except ContractError:
+                            pass
+        kwargs["child_inputs"] = child_inputs or None
+    elif kind in SYNTH_KINDS:
+        kwargs["source_loader"] = lambda uid: loader(root_path, state, uid)
+        read_results: dict[str, Any] = {}
+        for uid in state.get("units", {}):
+            t_u = state.get("tasks", {}).get(uid)
+            if t_u and t_u.get("status") == "done" and t_u.get("output"):
+                out_p = root_path / t_u["output"]
+                if out_p.is_file():
+                    try:
+                        read_results[uid] = read_json(out_p).get("result")
+                    except ContractError:
+                        pass
+        kwargs["read_results"] = read_results
+    return kwargs
+
+
+def lint_for_task(
+    root: Path | str,
+    state: dict[str, Any],
+    tid: str,
+    result: dict[str, Any],
+    packet: dict[str, Any] | None = None,
+    source_text_fn: Callable[[Path, dict[str, Any], str], str] | None = None,
+) -> dict[str, Any]:
+    """Run deterministic pre-collection lint for task `tid` using shared stage context."""
+    task_info = state.get("tasks", {}).get(tid) or {}
+    kind = task_info.get("kind", "")
+    if kind not in {"read", "merge"} and kind not in SYNTH_KINDS:
+        return _report([], [])
+    kwargs = build_lint_kwargs(root, state, tid, kind, packet=packet, source_text_fn=source_text_fn)
+    return lint_stage(kind, result, **kwargs)
 
 
 def _format_item(idx: int, item: dict[str, Any]) -> str:

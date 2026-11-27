@@ -5,6 +5,8 @@ SVG_LINT := vendor/svg-diagram/tools/svg-lint/bin/svg-lint.mjs
 .PHONY: doctor gates-selftest e2e thinking-test pipeline-test production-test vendor-test production-run production-status production-cycle production-metrics production-sync production-claim-batch production-collect-dir production-refit production-release production-prune portfolio bridge audit compile thinking-audit candidate eval-preflight eval-report publish lint-svg new-book dsh-pack dsh-pack-full dsh-install dsh-register-skill dsh-verify
 
 doctor: gates-selftest
+	@echo "—— 架构适应度闸门（循环依赖 / 版本一致 / 路径 / 超时）——"
+	@$(PY) scripts/arch_check.py
 	@echo "—— cangjie-skill（可选程序能力）——"
 	@if [ -f "$(CANGJIE)" ]; then \
 		$(PY) $(CANGJIE) doctor; \

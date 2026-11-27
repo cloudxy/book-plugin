@@ -11,7 +11,6 @@ import json
 import os
 from pathlib import Path
 import re
-import tempfile
 import time
 
 from book_skill_common import ContractError, read_json
@@ -24,14 +23,15 @@ from distill_skill import (
     SEVERITIES,
     VOICES,
 )
-from production_common import atomic_json
+from production_common import SYNTH_KINDS, atomic_json, atomic_text, locked
+import production_core
+import production_lint
 from production_stages import AUDIT_PROBLEMS, ENTRY_STATUS, REPAIR_STAGES, RISK_FLAGS
 import worker_schema
 
 PART_KEYS = ("conflicts", "limitations", "open_connections")
 SYNTH_MAIN_KEYS = ("description", "core", "uses", "limits", "inputs", "procedures")
 SYNTH_GROUPS = ("capabilities", "examples", "episodes", "habits")
-SYNTH_KINDS = ("synthesize", "synthesize-detail")
 STRIP_META_KEYS = frozenset({"path", "snapshot", "raw_path", "source_path"})
 
 _PRIMARY_BREAK = re.compile(
@@ -44,18 +44,7 @@ _NO_LINE_START = frozenset("」』”》）’\"'])。！？；：，、.!?;:,")
 
 
 def _atomic_text(path: Path, content: str) -> None:
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, name = tempfile.mkstemp(prefix=".pending-", dir=path.parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            stream.write(content)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(name, path)
-    finally:
-        if os.path.exists(name):
-            os.unlink(name)
+    atomic_text(path, content)
 
 
 def _split_segments(text: str, pattern: re.Pattern[str]) -> list[str]:
@@ -657,22 +646,14 @@ def save_ledger(out_dir: Path, ledger: dict[str, dict]) -> Path:
 
 
 def _release_claim(prod, root: Path, packet: dict, prev_status: str = "queued") -> None:
-    """Defensive rollback if a claimed task must be returned without polluting usage/attempts."""
+    """Defensive rollback delegating to canonical release() without polluting usage/attempts."""
+    prod = prod or production_core
     tid = packet["task_id"]
     token = packet["claim_token"]
-    with prod.locked(root):
-        state = prod.read_state(root)
-        t = state["tasks"].get(tid)
-        if not t or t.get("status") != "running" or t.get("lease", {}).get("token") != token:
-            return
-        size = t.pop("packet_chars", 0)
-        t.pop("lease", None)
-        t["status"] = prev_status
-        t["attempts"] = max(0, t.get("attempts", 1) - 1)
-        usage = state.get("usage", {})
-        usage["calls"] = max(0, usage.get("calls", 1) - 1)
-        usage["input_chars"] = max(0, usage.get("input_chars", size) - size)
-        prod.save(root, state)
+    try:
+        prod.release(root, task_id=tid, token=token, restore_status=prev_status)
+    except TypeError:
+        prod.release(root, task_id=tid)
 
 
 def _normalize_kinds(kinds) -> set[str] | None:
@@ -694,6 +675,7 @@ def claim_batch(
     fmt: str = "prompt",
 ) -> dict:
     """Claim up to `count` ready tasks, write prompt/json files, update ledger, return compact summary."""
+    prod = prod or production_core
     if not isinstance(count, int) or count < 1:
         raise ContractError("count must be a positive integer")
     if fmt not in {"prompt", "json"}:
@@ -706,49 +688,52 @@ def claim_batch(
     responses_dir.mkdir(parents=True, exist_ok=True)
 
     wanted_kinds = _normalize_kinds(kinds)
-    ledger = load_ledger(work_dir)
-    claimed_entries: list[dict] = []
+    with locked(work_dir):
+        ledger = load_ledger(work_dir)
+        claimed_entries: list[dict] = []
 
-    if wanted_kinds is not None:
-        # Advance deterministic steps and pre-select ready matching tids to avoid touching non-matching tasks/usage.
-        with prod.locked(root_path):
-            state = prod.read_state(root_path)
-            prod.check_sources(state)
-            prod.refresh(root_path, state)
-            prod.run_python_tasks(root_path, state, owner)
-            prod.save(root_path, state)
-            now = time.time()
-            candidates = [
-                (tid, t["status"])
-                for tid, t in state["tasks"].items()
-                if t["kind"] in wanted_kinds and not prod.python_task(t) and prod.eligible(state, t, now)
-            ]
-        for tid, prev_status in candidates:
-            if len(claimed_entries) >= count:
-                break
-            packet = prod.claim(root_path, owner, wanted=tid)
-            if not packet:
-                st = prod.read_state(root_path)
-                running = sum(t["status"] == "running" for t in st["tasks"].values())
-                if running >= st["policy"]["parallel"] or st.get("stop_reason"):
+        if wanted_kinds is not None:
+            # Advance deterministic steps and pre-select ready matching tids to avoid touching non-matching tasks/usage.
+            with prod.locked(root_path):
+                state = prod.read_state(root_path)
+                prod.check_sources(state)
+                prod.refresh(root_path, state)
+                prod.run_python_tasks(root_path, state, owner)
+                prod.save(root_path, state)
+                now = time.time()
+                candidates = [
+                    (tid, t["status"])
+                    for tid, t in state["tasks"].items()
+                    if t["kind"] in wanted_kinds and not prod.python_task(t) and prod.eligible(state, t, now)
+                ]
+            for tid, prev_status in candidates:
+                if len(claimed_entries) >= count:
                     break
-                continue
-            if packet.get("stage") not in wanted_kinds:
-                _release_claim(prod, root_path, packet, prev_status=prev_status)
-                continue
-            entry = _materialize_claimed(packet, prompts_dir, responses_dir, fmt)
-            ledger[entry["tid"]] = entry
-            claimed_entries.append(entry)
-    else:
-        for _ in range(count):
-            packet = prod.claim(root_path, owner)
-            if not packet:
-                break
-            entry = _materialize_claimed(packet, prompts_dir, responses_dir, fmt)
-            ledger[entry["tid"]] = entry
-            claimed_entries.append(entry)
+                packet = prod.claim(root_path, owner, wanted=tid)
+                if not packet:
+                    st = prod.read_state(root_path)
+                    running = sum(t["status"] == "running" for t in st["tasks"].values())
+                    if running >= st["policy"]["parallel"] or st.get("stop_reason"):
+                        break
+                    continue
+                if packet.get("stage") not in wanted_kinds:
+                    _release_claim(prod, root_path, packet, prev_status=prev_status)
+                    continue
+                entry = _materialize_claimed(packet, prompts_dir, responses_dir, fmt)
+                ledger[entry["tid"]] = entry
+                save_ledger(work_dir, ledger)
+                claimed_entries.append(entry)
+        else:
+            for _ in range(count):
+                packet = prod.claim(root_path, owner)
+                if not packet:
+                    break
+                entry = _materialize_claimed(packet, prompts_dir, responses_dir, fmt)
+                ledger[entry["tid"]] = entry
+                save_ledger(work_dir, ledger)
+                claimed_entries.append(entry)
 
-    ledger_path = save_ledger(work_dir, ledger)
+        ledger_path = save_ledger(work_dir, ledger)
     return {
         "claimed": claimed_entries,
         "count": len(claimed_entries),
@@ -785,35 +770,8 @@ def _materialize_claimed(packet: dict, prompts_dir: Path, responses_dir: Path, f
 
 
 def _lint_kwargs(prod, state: dict, tid: str, kind: str, packet: dict, root: Path) -> dict:
-    kwargs: dict = {"packet": packet, "tid": tid, "root": root, "state": state}
-    if kind == "read":
-        src_text = (packet.get("source_unit") or {}).get("text")
-        if src_text is None and hasattr(prod, "source_text") and tid in state.get("units", {}):
-            try:
-                src_text = prod.source_text(root, state, tid)
-            except (ContractError, OSError, KeyError):
-                src_text = ""
-        kwargs["source_text"] = src_text or ""
-        kwargs["unit_meta"] = state.get("units", {}).get(tid)
-        tpl_genres = (packet.get("templates") or {}).get("genres")
-        kwargs["genres"] = list(tpl_genres) if isinstance(tpl_genres, dict) else state.get("product", {}).get("genres")
-    elif kind == "merge":
-        kwargs["child_inputs"] = packet.get("inputs") or _dep_results_for(root, state, tid)
-    elif kind in SYNTH_KINDS:
-        if hasattr(prod, "source_text"):
-            kwargs["source_loader"] = lambda uid: prod.source_text(root, state, uid)
-        read_results: dict = {}
-        for uid in state.get("units", {}):
-            t_u = state.get("tasks", {}).get(uid)
-            if t_u and t_u.get("status") == "done" and t_u.get("output"):
-                out_p = root / t_u["output"]
-                if out_p.is_file():
-                    try:
-                        read_results[uid] = read_json(out_p).get("result")
-                    except ContractError:
-                        pass
-        kwargs["read_results"] = read_results
-    return kwargs
+    loader = prod.source_text if (prod is not None and hasattr(prod, "source_text")) else None
+    return production_lint.build_lint_kwargs(root, state, tid, kind, packet=packet, source_text_fn=loader)
 
 
 def _call_lint(lint_fn, prod, state: dict, tid: str, kind: str, result: dict, packet: dict, root: Path):
@@ -989,17 +947,14 @@ def _load_or_assemble(
     return "ok", data, None
 
 
-def collect_dir(
+def _collect_dir_impl(
     prod,
-    root: Path | str,
-    in_dir: Path | str,
+    root_path: Path,
+    work_dir: Path,
     executor,
     check_only: bool = False,
     lint_fn=None,
 ) -> dict:
-    """Validate and optionally collect all ready responses listed in in_dir/claimed.json."""
-    root_path = Path(root).resolve()
-    work_dir = Path(in_dir).resolve()
     responses_dir = work_dir / "responses"
     ledger = load_ledger(work_dir)
     state = prod.read_state(root_path)
@@ -1008,7 +963,6 @@ def collect_dir(
     checked: list[dict] = []
     failed: list[dict] = []
     pending: list[str] = []
-    ledger_changed = False
 
     for tid in list(ledger):
         item = ledger[tid]
@@ -1074,7 +1028,8 @@ def collect_dir(
         result_path.unlink(missing_ok=True)
         archived = archive_parts(tid, resp_dir)
         ledger.pop(tid, None)
-        ledger_changed = True
+        # Persist ledger per-item so a mid-batch crash never leaves an already-collected task in claimed.json.
+        save_ledger(work_dir, ledger)
         collected.append({
             "tid": tid,
             "stage": chk["stage"],
@@ -1082,9 +1037,6 @@ def collect_dir(
             "archived_parts": archived,
         })
         state = prod.read_state(root_path)
-
-    if ledger_changed and not check_only:
-        save_ledger(work_dir, ledger)
 
     return {
         "check_only": check_only,
@@ -1094,6 +1046,24 @@ def collect_dir(
         "pending": pending,
         "remaining": sorted(ledger),
     }
+
+
+def collect_dir(
+    prod,
+    root: Path | str,
+    in_dir: Path | str,
+    executor,
+    check_only: bool = False,
+    lint_fn=None,
+) -> dict:
+    """Validate and optionally collect all ready responses listed in in_dir/claimed.json."""
+    prod = prod or production_core
+    root_path = Path(root).resolve()
+    work_dir = Path(in_dir).resolve()
+    if check_only:
+        return _collect_dir_impl(prod, root_path, work_dir, executor, check_only=True, lint_fn=lint_fn)
+    with locked(work_dir):
+        return _collect_dir_impl(prod, root_path, work_dir, executor, check_only=False, lint_fn=lint_fn)
 
 
 def _has_response_artifact(tid: str, item: dict, responses_dir: Path) -> bool:
@@ -1111,6 +1081,7 @@ def refit(
     lint_fn=None,
 ) -> dict:
     """Refresh expired leases, reclaim ledger tasks that already have responses on disk, and collect."""
+    prod = prod or production_core
     root_path = Path(root).resolve()
     work_dir = Path(out_dir).resolve()
     responses_dir = work_dir / "responses"
@@ -1124,7 +1095,7 @@ def refit(
         ]
         ledger = load_ledger(work_dir)
         already_done = [tid for tid in ledger if state["tasks"].get(tid, {}).get("status") == "done"]
-        collect_res = collect_dir(prod, root_path, work_dir, executor, check_only=True, lint_fn=lint_fn)
+        collect_res = _collect_dir_impl(prod, root_path, work_dir, executor, check_only=True, lint_fn=lint_fn)
         return {
             "check_only": True,
             "expired": expired,
@@ -1134,122 +1105,121 @@ def refit(
             "collect": collect_res,
         }
 
-    with prod.locked(root_path):
-        state = prod.read_state(root_path)
-        prod.check_sources(state)
-        expired = [
-            tid for tid, t in state["tasks"].items()
-            if t["status"] == "running" and t.get("lease", {}).get("until", now + 1) < now
-        ]
-        prod.refresh(root_path, state)
-        prod.save(root_path, state)
+    with locked(work_dir):
+        with prod.locked(root_path):
+            state = prod.read_state(root_path)
+            prod.check_sources(state)
+            expired = [
+                tid for tid, t in state["tasks"].items()
+                if t["status"] == "running" and t.get("lease", {}).get("until", now + 1) < now
+            ]
+            prod.refresh(root_path, state)
+            prod.save(root_path, state)
 
-    ledger = load_ledger(work_dir)
-    already_done: list[str] = []
-    ledger_dirty = False
-    for tid in list(ledger):
-        if state["tasks"].get(tid, {}).get("status") == "done":
-            already_done.append(tid)
-            ledger.pop(tid, None)
-            ledger_dirty = True
-    if ledger_dirty:
-        save_ledger(work_dir, ledger)
-
-    reclaimed: list[dict] = []
-    not_reclaimed: list[str] = []
-    attempted_reclaim: set[str] = set()
-
-    agg_collected: list[dict] = []
-    agg_checked: dict[str, dict] = {}
-    agg_failed: dict[str, dict] = {}
-    last_pending: list[str] = []
-    last_remaining: list[str] = sorted(ledger)
-
-    while True:
-        state = prod.read_state(root_path)
         ledger = load_ledger(work_dir)
-        claimed_this_pass = False
-        ledger_updated = False
-
+        already_done: list[str] = []
+        ledger_dirty = False
         for tid in list(ledger):
-            if tid in attempted_reclaim:
-                continue
-            item = ledger[tid]
-            task_info = state["tasks"].get(tid)
-            if not task_info or task_info["status"] == "done":
-                continue
-            if task_info["status"] == "running" and task_info.get("lease", {}).get("token") == item.get("token"):
-                continue
-            if not _has_response_artifact(tid, item, responses_dir):
-                continue
-
-            # Pre-validate before spending a re-claim so broken responses never burn attempts/budget.
-            result_path = Path(item.get("result") or (responses_dir / f"{tid}.json"))
-            load_status, parsed, _ = _load_or_assemble(
-                root_path, state, tid, task_info["kind"], result_path, write_output=False
-            )
-            if load_status != "ok":
-                attempted_reclaim.add(tid)
-                continue
-            exec_info = _resolve_executor(executor, tid, item)
-            if not check_response(prod, root_path, tid, parsed, exec_info, lint_fn=lint_fn)["ok"]:
-                attempted_reclaim.add(tid)
-                continue
-
-            packet = prod.claim(root_path, owner, wanted=tid)
-            if not packet:
-                st = prod.read_state(root_path)
-                running = sum(t["status"] == "running" for t in st["tasks"].values())
-                if running >= st["policy"]["parallel"]:
-                    break
-                attempted_reclaim.add(tid)
-                not_reclaimed.append(tid)
-                continue
-
-            attempted_reclaim.add(tid)
-            item["token"] = packet["claim_token"]
-            item["attempt"] = packet.get("attempt")
-            ledger[tid] = item
-            ledger_updated = True
-            claimed_this_pass = True
-            reclaimed.append({"tid": tid, "token": packet["claim_token"], "attempt": packet.get("attempt")})
-
-        if ledger_updated:
+            if state["tasks"].get(tid, {}).get("status") == "done":
+                already_done.append(tid)
+                ledger.pop(tid, None)
+                ledger_dirty = True
+        if ledger_dirty:
             save_ledger(work_dir, ledger)
 
-        step = collect_dir(prod, root_path, work_dir, executor, check_only=False, lint_fn=lint_fn)
-        agg_collected.extend(step["collected"])
-        for entry in step["checked"]:
-            agg_checked[entry["tid"]] = entry
-        for entry in step["collected"]:
-            agg_failed.pop(entry["tid"], None)
-        for entry in step["failed"]:
-            agg_failed[entry["tid"]] = entry
-        last_pending = step["pending"]
-        last_remaining = step["remaining"]
+        reclaimed: list[dict] = []
+        not_reclaimed: list[str] = []
+        attempted_reclaim: set[str] = set()
 
-        if not step["collected"]:
-            break
-        # Check if any more expired-with-response tasks remain to be reclaimed after slots freed.
-        next_state = prod.read_state(root_path)
-        next_ledger = load_ledger(work_dir)
-        more = any(
-            tid not in attempted_reclaim
-            and next_state["tasks"].get(tid, {}).get("status") not in {"done", "running"}
-            and _has_response_artifact(tid, it, responses_dir)
-            for tid, it in next_ledger.items()
-        )
-        if not more:
-            break
+        agg_collected: list[dict] = []
+        agg_checked: dict[str, dict] = {}
+        agg_failed: dict[str, dict] = {}
+        last_pending: list[str] = []
+        last_remaining: list[str] = sorted(ledger)
 
-    final_state = prod.read_state(root_path)
-    final_ledger = load_ledger(work_dir)
-    for tid, it in final_ledger.items():
-        if tid in not_reclaimed or tid in attempted_reclaim:
-            continue
-        st_t = final_state["tasks"].get(tid)
-        if st_t and st_t["status"] not in {"done", "running"} and _has_response_artifact(tid, it, responses_dir):
-            not_reclaimed.append(tid)
+        while True:
+            state = prod.read_state(root_path)
+            ledger = load_ledger(work_dir)
+            ledger_updated = False
+
+            for tid in list(ledger):
+                if tid in attempted_reclaim:
+                    continue
+                item = ledger[tid]
+                task_info = state["tasks"].get(tid)
+                if not task_info or task_info["status"] == "done":
+                    continue
+                if task_info["status"] == "running" and task_info.get("lease", {}).get("token") == item.get("token"):
+                    continue
+                if not _has_response_artifact(tid, item, responses_dir):
+                    continue
+
+                # Pre-validate before spending a re-claim so broken responses never burn attempts/budget.
+                result_path = Path(item.get("result") or (responses_dir / f"{tid}.json"))
+                load_status, parsed, _ = _load_or_assemble(
+                    root_path, state, tid, task_info["kind"], result_path, write_output=False
+                )
+                if load_status != "ok":
+                    attempted_reclaim.add(tid)
+                    continue
+                exec_info = _resolve_executor(executor, tid, item)
+                if not check_response(prod, root_path, tid, parsed, exec_info, lint_fn=lint_fn)["ok"]:
+                    attempted_reclaim.add(tid)
+                    continue
+
+                packet = prod.claim(root_path, owner, wanted=tid)
+                if not packet:
+                    st = prod.read_state(root_path)
+                    running = sum(t["status"] == "running" for t in st["tasks"].values())
+                    if running >= st["policy"]["parallel"]:
+                        break
+                    attempted_reclaim.add(tid)
+                    not_reclaimed.append(tid)
+                    continue
+
+                attempted_reclaim.add(tid)
+                item["token"] = packet["claim_token"]
+                item["attempt"] = packet.get("attempt")
+                ledger[tid] = item
+                ledger_updated = True
+                reclaimed.append({"tid": tid, "token": packet["claim_token"], "attempt": packet.get("attempt")})
+
+            if ledger_updated:
+                save_ledger(work_dir, ledger)
+
+            step = _collect_dir_impl(prod, root_path, work_dir, executor, check_only=False, lint_fn=lint_fn)
+            agg_collected.extend(step["collected"])
+            for entry in step["checked"]:
+                agg_checked[entry["tid"]] = entry
+            for entry in step["collected"]:
+                agg_failed.pop(entry["tid"], None)
+            for entry in step["failed"]:
+                agg_failed[entry["tid"]] = entry
+            last_pending = step["pending"]
+            last_remaining = step["remaining"]
+
+            if not step["collected"]:
+                break
+            # Check if any more expired-with-response tasks remain to be reclaimed after slots freed.
+            next_state = prod.read_state(root_path)
+            next_ledger = load_ledger(work_dir)
+            more = any(
+                tid not in attempted_reclaim
+                and next_state["tasks"].get(tid, {}).get("status") not in {"done", "running"}
+                and _has_response_artifact(tid, it, responses_dir)
+                for tid, it in next_ledger.items()
+            )
+            if not more:
+                break
+
+        final_state = prod.read_state(root_path)
+        final_ledger = load_ledger(work_dir)
+        for tid, it in final_ledger.items():
+            if tid in not_reclaimed or tid in attempted_reclaim:
+                continue
+            st_t = final_state["tasks"].get(tid)
+            if st_t and st_t["status"] not in {"done", "running"} and _has_response_artifact(tid, it, responses_dir):
+                not_reclaimed.append(tid)
 
     return {
         "check_only": False,

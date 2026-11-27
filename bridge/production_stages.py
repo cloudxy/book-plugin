@@ -11,13 +11,22 @@ split by budget into independent parts and aggregated by script, never truncated
 from __future__ import annotations
 
 import bisect
+from collections import OrderedDict
 import json
 import math
 from pathlib import Path
 import re
+import threading
 
 from book_skill_common import ContractError, digest, read_json, slug, text
-from production_common import strings
+from production_common import (
+    MODULE_SCHEMAS,
+    PYTHON_KINDS,
+    atomic_json,
+    atomic_text,
+    dependency_order,
+    strings,
+)
 from distill_skill import (
     ADVISORY_CATEGORIES,
     BLOCKING_CATEGORIES,
@@ -38,7 +47,6 @@ MODULES_V2 = REFERENCES / "production-modules-v2.json"
 MODULES = MODULES_V1
 SCHEMA_V1 = "stage-modules/1"
 SCHEMA_V2 = "stage-modules/2"
-MODULE_SCHEMAS = {SCHEMA_V1, SCHEMA_V2}
 GENRES = ("argument", "narrative", "serial", "poetry", "science")
 GENRE_CHUNK_DEFAULTS = {
     "argument": 10000,
@@ -47,7 +55,6 @@ GENRE_CHUNK_DEFAULTS = {
     "narrative": 15000,
     "serial": 100000,
 }
-PYTHON_KINDS = {"build", "audit", "ledger"}
 OUTPUT = {
     "read": "read/2",
     "merge": "merge/2",
@@ -73,22 +80,33 @@ ENTRY_STATUS = ("explicit", "inferred", "unresolved")
 REPAIR_STAGES = ("read", "merge", "synthesize")
 DEFAULT_PART_CHARS = 200000
 _UNIT_ID_RE = re.compile(r"s\d{3}-u\d{4}")
-_CACHE = {}
+_CACHE_LOCK = threading.RLock()
+_CACHE: OrderedDict = OrderedDict()
+_SNAPSHOT_LOCK = threading.RLock()
+_SNAPSHOT_CACHE: OrderedDict = OrderedDict()
+_SNAPSHOT_CACHE_MAX = 8
 
 
 def load(path):
     path = Path(path)
     stat = path.stat()
     key = (str(path), stat.st_mtime_ns, stat.st_size)
-    if key not in _CACHE:
-        if len(_CACHE) > 32:
-            _CACHE.clear()
-        _CACHE[key] = read_json(path)
-    return _CACHE[key]
+    with _CACHE_LOCK:
+        hit = _CACHE.get(key)
+        if hit is not None:
+            _CACHE.move_to_end(key)
+            return hit
+    data = read_json(path)
+    with _CACHE_LOCK:
+        _CACHE[key] = data
+        _CACHE.move_to_end(key)
+        while len(_CACHE) > 32:
+            _CACHE.popitem(last=False)
+    return data
 
 
 def module_data(state):
-    return load(state.get("prompts") or MODULES)
+    return load(state.get("prompts") or MODULES_V1)
 
 
 def is_v2_modules(state) -> bool:
@@ -100,7 +118,7 @@ def legacy(state) -> bool:
 
 
 def bundled(v2: bool = False):
-    return load(MODULES_V2 if v2 else MODULES)
+    return load(MODULES_V2 if v2 else MODULES_V1)
 
 
 def features(state):
@@ -301,10 +319,29 @@ def source_meta(state, uid):
     return source, {k: v for k, v in source.items() if k not in {"path", "snapshot"}}
 
 
+def _read_snapshot_cached(snap_path: Path) -> str:
+    snap_path = Path(snap_path)
+    st = snap_path.stat()
+    key = (str(snap_path.resolve()), st.st_mtime_ns, st.st_size, st.st_ino)
+    with _SNAPSHOT_LOCK:
+        hit = _SNAPSHOT_CACHE.get(key)
+        if hit is not None:
+            _SNAPSHOT_CACHE.move_to_end(key)
+            return hit
+    body = snap_path.read_text(encoding="utf-8")
+    with _SNAPSHOT_LOCK:
+        _SNAPSHOT_CACHE[key] = body
+        _SNAPSHOT_CACHE.move_to_end(key)
+        while len(_SNAPSHOT_CACHE) > _SNAPSHOT_CACHE_MAX:
+            _SNAPSHOT_CACHE.popitem(last=False)
+    return body
+
+
 def source_text(root, state, uid):
     unit = state["units"][uid]
     source = next(s for s in state["sources"] if s["id"] == unit["source"])
-    value = (Path(root) / source["snapshot"]).read_text(encoding="utf-8")[unit["start"]:unit["end"]]
+    body = _read_snapshot_cached(Path(root) / source["snapshot"])
+    value = body[unit["start"]:unit["end"]]
     if digest(value.encode()) != unit["sha256"]:
         raise ContractError("source snapshot changed")
     return value
@@ -1016,26 +1053,6 @@ def _pack(order, cost, base, limit):
     return parts
 
 
-def _topo_order(tasks):
-    visited, active, result = set(), set(), []
-
-    def visit(tid):
-        if tid in active or tid not in tasks:
-            raise ContractError("cyclic or missing task dependency")
-        if tid in visited:
-            return
-        active.add(tid)
-        for dep in tasks[tid]["deps"]:
-            visit(dep)
-        active.remove(tid)
-        visited.add(tid)
-        result.append(tid)
-
-    for tid in tasks:
-        visit(tid)
-    return result
-
-
 def _apply(state, stage, parts, stage_deps, mode, extra=None):
     tasks = state["tasks"]
     prefix = f"{stage}-part-"
@@ -1097,7 +1114,7 @@ def _layout_merge(root, state):
 
     for _ in range(8):
         step_changed = False
-        for tid in _topo_order(tasks):
+        for tid in dependency_order(tasks):
             t = tasks[tid]
             if t["kind"] != "merge" or t["status"] in {"done", "running"} or len(t["deps"]) <= 2:
                 continue
@@ -2024,11 +2041,9 @@ def write_ledger(root, state):
         "note": "底账记录全部声明正文的实际阅读任务；哈希只绑定内容和位置，不证明理解。",
     }
     out.mkdir(parents=True, exist_ok=True)
-    from production_common import atomic_json
-
     atomic_json(out / "ledger.json", ledger)
-    (out / "overview.md").write_text("\n\n".join(overview) + "\n", encoding="utf-8")
-    (out / "entries.jsonl").write_text("".join(json.dumps(e, ensure_ascii=False) + "\n" for e in entries), encoding="utf-8")
+    atomic_text(out / "overview.md", "\n\n".join(overview) + "\n")
+    atomic_text(out / "entries.jsonl", "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in entries))
     return {
         "ledger": "l1/ledger.json",
         "overview": "l1/overview.md",
@@ -2107,6 +2122,25 @@ def route_review_failure(state, result, now):
             "repairs": [r for r in repairs if r["stage"] == "synthesize"],
         }
     reset(synth)
+    # In two-stage synthesis, propagate structural/coverage/upstream repairs to synthesize-plan so the
+    # synthesis pass is not locked to a broken plan or stale primary_context.
+    if "synthesize-plan" in tasks:
+        upstream_repaired = any(r["stage"] in {"read", "merge"} for r in routes)
+        structural_plan_issue = (
+            upstream_repaired
+            or bool(result.get("blocking_issues"))
+            or bool(result.get("issues"))
+            or any(
+                r.get("category") in {"core-mechanism-missing", "voice-error", "reality-error", "contradiction"}
+                or not r.get("targets")
+                for r in active_repairs
+            )
+        )
+        if structural_plan_issue:
+            plan_task = tasks["synthesize-plan"]
+            plan_task["feedback"] = synth["feedback"]
+            reset(plan_task)
+            plan_task["cause"] = "repair"
     routes.append({"stage": "synthesize", "targets": [k for k, v in result.get("decisions", {}).items() if v["verdict"] != "pass"]})
     state.setdefault("repairs", {})["review"] = repair_rounds(state, "review") + 1
     return routes

@@ -6,13 +6,16 @@
 图件闸仍只审计 SVG；本脚本不是闸门。
 """
 import argparse
+import ipaddress
 import os
 import shutil
 import sys
+import tempfile
+from urllib.parse import urlparse
 
 PINNED = '0.4.0'
-GROK_FILES = '/Users/xuyun/Documents/grok-files'
 MAX_BYTES = 200000
+MAX_IMAGE_BYTES = 20 * 1024 * 1024  # 20 MiB hard cap on downloaded image bytes
 
 
 def q(*parts):
@@ -32,6 +35,37 @@ def banned(path, ws):
 
 def keys_present():
     return bool(os.environ.get('HCTI_API_ID')) and bool(os.environ.get('HCTI_API_KEY'))
+
+
+def _is_safe_https_url(url):
+    parsed = urlparse(url or '')
+    if parsed.scheme != 'https' or not parsed.hostname:
+        return False
+    host = parsed.hostname.lower()
+    if host in ('localhost', 'localhost.localdomain') or host.endswith('.local'):
+        return False
+    try:
+        addr = ipaddress.ip_address(host)
+        if addr.is_private or addr.is_loopback or addr.is_link_local or addr.is_reserved or addr.is_multicast:
+            return False
+    except ValueError:
+        pass
+    return True
+
+
+def _atomic_write_bytes(path, data):
+    parent = os.path.dirname(path) or '.'
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix='.pending-', dir=parent)
+    try:
+        with os.fdopen(fd, 'wb') as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    finally:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
 
 
 def load_client_module():
@@ -70,6 +104,22 @@ def read_text(path, ws, label):
         return f.read()
 
 
+def _download_bounded_https(url):
+    if not _is_safe_https_url(url):
+        raise ValueError('返回的下载链接不合法或非公网 https 地址')
+    import httpx
+    buf = bytearray()
+    with httpx.stream('GET', url, timeout=60.0, follow_redirects=True) as resp:
+        resp.raise_for_status()
+        if not _is_safe_https_url(str(resp.url)):
+            raise ValueError('重定向后的下载地址非公网 https')
+        for chunk in resp.iter_bytes(65536):
+            buf.extend(chunk)
+            if len(buf) > MAX_IMAGE_BYTES:
+                raise ValueError('图片体积超过上限（%d 字节）' % MAX_IMAGE_BYTES)
+    return bytes(buf)
+
+
 def cmd_render(args):
     ws = os.path.abspath(args.ws)
     html_path = os.path.abspath(args.html)
@@ -92,7 +142,12 @@ def cmd_render(args):
     if banned(out, ws):
         print('🔴 输出路径不能落在 books/ 或 .work/。')
         return 2
-    os.makedirs(os.path.dirname(out) or '.', exist_ok=True)
+    copy_dir = args.copy_to or (os.environ.get('BW_RENDER_COPY_DIR') or '').strip() or None
+    if copy_dir:
+        copy_dir = os.path.abspath(os.path.expanduser(copy_dir))
+        if banned(copy_dir, ws):
+            print('🔴 副本目录不能落在 books/ 或 .work/。')
+            return 2
     request = mod.CreateHtmlCssImageRequest(html=html, css=css or None)
     try:
         with mod.HtmlCssToImageClient.from_env() as client:
@@ -104,24 +159,22 @@ def cmd_render(args):
         print('🔴 服务未返回图片（HTTP %s）。' % getattr(result, 'status_code', '?'))
         return 1
     url = getattr(result, 'url', '') or ''
-    if not url.startswith('https://'):
-        print('🔴 返回的地址不是 https。')
+    if not _is_safe_https_url(url):
+        print('🔴 返回的地址不是合法公网 https。')
         return 1
-    import httpx
     try:
-        resp = httpx.get(url, timeout=60.0, follow_redirects=True)
-        resp.raise_for_status()
+        payload = _download_bounded_https(url)
     except Exception as e:
         print('🔴 下载图片失败：%s' % type(e).__name__)
         return 1
-    with open(out, 'wb') as f:
-        f.write(resp.content)
-    os.makedirs(GROK_FILES, exist_ok=True)
-    copy_to = os.path.join(GROK_FILES, os.path.basename(out))
-    if os.path.realpath(copy_to) != os.path.realpath(out):
-        shutil.copyfile(out, copy_to)
+    _atomic_write_bytes(out, payload)
     print('✔ 已写出 %s' % out)
-    print('✔ 副本 %s' % copy_to)
+    if copy_dir:
+        os.makedirs(copy_dir, exist_ok=True)
+        copy_to = os.path.join(copy_dir, os.path.basename(out))
+        if os.path.realpath(copy_to) != os.path.realpath(out):
+            _atomic_write_bytes(copy_to, payload)
+            print('✔ 副本 %s' % copy_to)
     return 0
 
 
@@ -131,6 +184,7 @@ def main():
     ap.add_argument('--html', help='本地 HTML 文件，不能在 books/ 或 .work/')
     ap.add_argument('--css', help='可选的本地 CSS 文件')
     ap.add_argument('--out', help='图片输出路径')
+    ap.add_argument('--copy-to', default=None, help='可选：额外复制副本到指定目录（也可用 BW_RENDER_COPY_DIR）')
     ap.add_argument('--ws', default=os.getcwd(), help='工作区根，用于拦住 books/ 与 .work/')
     args = ap.parse_args()
     if args.check:

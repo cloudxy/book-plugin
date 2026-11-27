@@ -14,9 +14,11 @@ import time
 
 from book_skill_common import ContractError, digest, read_json, tree_hashes
 from production_common import VERSION, atomic_json, locked
-import production as prod
-import production_stages as stages
+import production_core as prod
 from production_eval import execute, prepare, report
+import production_metrics as metrics
+import production_stages as stages
+import skill_portfolio
 
 
 def current_build(root, state):
@@ -142,6 +144,12 @@ def repair_from_evaluation(root, run, use_held_out=False, actor=None):
             tasks["synthesize"]["feedback"] = {"origin": "evaluation", "problems": synth}
             stages.reset(tasks["synthesize"])
             tasks["synthesize"]["cause"] = "repair"
+            if "synthesize-plan" in tasks and (
+                reads or any(p.get("stage") != "examples" for p in synth)
+            ):
+                tasks["synthesize-plan"]["feedback"] = {"origin": "evaluation", "problems": synth}
+                stages.reset(tasks["synthesize-plan"])
+                tasks["synthesize-plan"]["cause"] = "repair"
         history.extend(records)
         if use_held_out:
             consumed = state.setdefault("consumed_held_out", {})
@@ -196,7 +204,6 @@ def cycle(root, suite, source_context, worker, max_rounds=2, parallel=2, loading
 
 
 def deliver(root, ws, out, replace=False):
-    import skill_portfolio
     root = Path(root).resolve()
     prod.status(root)
     state = prod.read_state(root)
@@ -208,12 +215,20 @@ def deliver(root, ws, out, replace=False):
     run = run if run.is_absolute() else root / run
     skill_portfolio.register(ws, package, run)
     manifest = skill_portfolio.export(ws, out, None, replace)
+    out_resolved = str(Path(out).resolve())
+    portfolio_sha = digest(manifest)
     with locked(root):
         state = prod.read_state(root)
-        state.setdefault("deliveries", []).append({"build_id": built["build_id"], "out": str(Path(out).resolve()),
-                                                   "portfolio_sha256": digest(manifest), "time": time.time()})
-        state["events"].append({"type": "delivery", "build_id": built["build_id"], "time": time.time()})
-        prod.save(root, state)
+        deliveries = state.setdefault("deliveries", [])
+        existing = next(
+            (d for d in deliveries if d.get("build_id") == built["build_id"] and d.get("out") == out_resolved and d.get("portfolio_sha256") == portfolio_sha),
+            None,
+        )
+        if existing is None:
+            deliveries.append({"build_id": built["build_id"], "out": out_resolved,
+                               "portfolio_sha256": portfolio_sha, "time": time.time()})
+            state["events"].append({"type": "delivery", "build_id": built["build_id"], "time": time.time()})
+            prod.save(root, state)
     return {"status": "delivered", "build_id": built["build_id"], "portfolio": str(out), "entries": len(manifest["entries"])}
 
 
@@ -230,7 +245,6 @@ def _git():
 
 def record(root, regression=None, portfolio=None, baseline=None):
     """Seven separately evidenced items; none is inferred from another."""
-    import production_metrics as metrics
     root = Path(root).resolve()
     status = prod.status(root)
     state = prod.read_state(root)
@@ -255,7 +269,6 @@ def record(root, regression=None, portfolio=None, baseline=None):
     else:
         items["skill_usable_in_scope"] = {"status": "not-tested", "evidence": None}
     if portfolio:
-        import skill_portfolio
         try:
             manifest = skill_portfolio.verify_portfolio(portfolio)
             hit = [e for e in manifest["entries"] if (e.get("package", {}).get("build_id") or e.get("build_id")) == build]

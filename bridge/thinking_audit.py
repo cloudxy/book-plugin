@@ -8,8 +8,9 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from book_skill_common import (ContractError, SCHEMA, SUPPORTED_SCHEMAS, digest, input_snapshot, load_source,
-    markdown_records, qnorm, read_json, read_yaml, section, slug, text, write_json)
+from author_persona import episodes_from, node_contracts, persona_contracts
+from book_skill_common import (ContractError, SCHEMA, SUPPORTED_SCHEMAS, digest, has_cjk, input_snapshot,
+    load_source, markdown_records, qnorm, quote_over_limit, read_json, read_yaml, section, slug, text, write_json)
 
 
 def items(value, label):
@@ -54,8 +55,7 @@ def validate(book, source):
             raise ContractError(f"duplicate anchor id: {aid}")
         quote = text(anchor.get("quote"), f"{aid}.quote")
         normalized = qnorm(quote)
-        limit = len(normalized) <= 150 if re_cjk(quote) else len(quote.split()) <= 100
-        if not limit:
+        if quote_over_limit(quote):
             raise ContractError(f"{aid}: quote exceeds short-quote limit")
         start = anchor.get("start")
         if type(start) is not int or start < 0 or src[start:start + len(normalized)] != normalized:
@@ -74,7 +74,6 @@ def validate(book, source):
 
     episodes = {}
     if persona:
-        from author_persona import episodes_from
         episodes = episodes_from(book, snapshot, src, anchors)
     nodes, kinds = {}, {}
     node_kinds = ("concerns", "concepts", "claims", "relations", "operators", "conflicts")
@@ -109,7 +108,6 @@ def validate(book, source):
                 text(node.get(field), f"{nid}.{field}")
 
     if persona:
-        from author_persona import node_contracts
         node_contracts(nodes, kinds, episodes)
     core = model.get("core", {})
     text(core.get("text"), "core.text")
@@ -173,7 +171,6 @@ def validate(book, source):
             raise ContractError(f"{nid}: example does not use this operation")
     author_targets = {}
     if persona:
-        from author_persona import persona_contracts
         author_targets = persona_contracts(model, nodes, kinds, episodes, styles, examples, closure)
     procedures = model.get("procedures", {})
     if procedures.get("status") == "not_applicable":
@@ -206,7 +203,7 @@ def validate(book, source):
 
 
 def re_cjk(value):
-    return any("\u3400" <= c <= "\u9fff" for c in value)
+    return has_cjk(value)
 
 
 def audit(book, source, review=None):

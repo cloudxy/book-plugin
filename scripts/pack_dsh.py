@@ -115,6 +115,42 @@ def sha256_file(path):
     return h.hexdigest()
 
 
+def _unquote_yaml_scalar(val):
+    s = val.strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'"):
+        return s[1:-1]
+    return s
+
+
+def _extract_frontmatter_field(frontmatter, key):
+    """Extract a top-level YAML scalar (single-line or > / | block scalar) from frontmatter."""
+    lines = frontmatter.splitlines()
+    pat = re.compile(r'^%s:\s*(.*)$' % re.escape(key))
+    for idx, line in enumerate(lines):
+        m = pat.match(line)
+        if not m:
+            continue
+        raw = m.group(1).strip()
+        if raw in ('>', '>-', '>+', '|', '|-', '|+'):
+            folded = raw.startswith('>')
+            block = []
+            for cont in lines[idx + 1:]:
+                if not cont.strip():
+                    block.append('')
+                    continue
+                if cont[0] in (' ', '\t'):
+                    block.append(cont.strip() if folded else cont.lstrip(' \t'))
+                    continue
+                break
+            while block and block[-1] == '':
+                block.pop()
+            if folded:
+                return ' '.join(part for part in block if part).strip()
+            return '\n'.join(block).strip()
+        return _unquote_yaml_scalar(raw)
+    return None
+
+
 def parse_skill_frontmatter(skill_md_path):
     """Parse name & description from SKILL.md YAML frontmatter; returns (name, description) or None."""
     try:
@@ -126,17 +162,10 @@ def parse_skill_frontmatter(skill_md_path):
     if not m:
         return None
     fm = m.group(1)
-    nm = re.search(r'^name:\s*(.+)$', fm, re.M)
-    dm = re.search(r'^description:\s*(.+)$', fm, re.M)
-    if not nm or not dm:
+    sname = _extract_frontmatter_field(fm, 'name')
+    desc = _extract_frontmatter_field(fm, 'description')
+    if not sname or not desc:
         return None
-    def _unq(val):
-        s = val.strip()
-        if len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'"):
-            return s[1:-1]
-        return s
-    sname = _unq(nm.group(1))
-    desc = _unq(dm.group(1))
     if not SLUG_RE.match(sname) or not desc:
         return None
     return sname, desc
@@ -218,18 +247,34 @@ def discover_agents(root):
             real = os.path.realpath(full)
             if not os.path.isfile(real) or real in seen_real:
                 continue
-            stem = entry[:-3].lower()
-            if not SLUG_RE.match(stem) or stem in used_names:
+            agent_name = entry[:-3].lower()
+            try:
+                with open(real, encoding='utf-8') as f:
+                    raw = f.read()
+                fm_m = re.match(r'^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)', raw)
+                if fm_m:
+                    fm_name = _extract_frontmatter_field(fm_m.group(1), 'name')
+                    if fm_name:
+                        agent_name = fm_name
+            except OSError:
+                continue
+            if not SLUG_RE.match(agent_name) or agent_name in used_names:
                 continue
             seen_real.add(real)
-            used_names.add(stem)
-            found.append({'name': stem, 'filename': entry, 'realpath': real})
+            used_names.add(agent_name)
+            found.append({'name': agent_name, 'filename': entry, 'realpath': real})
     return found
 
 
-def is_forbidden_relpath(relpath, allow_installed_skills=False):
+def is_forbidden_relpath(relpath, allow_installed_skills=False, is_dir=False):
     """Return a reason string if relpath must NEVER enter a distributed DSH plugin package."""
-    norm = relpath.replace('\\', '/').lstrip('./')
+    raw = relpath.replace('\\', '/')
+    if raw.startswith('/'):
+        return 'absolute path'
+    raw_parts = [p for p in raw.split('/') if p]
+    if '..' in raw_parts:
+        return 'path traversal'
+    norm = raw.lstrip('./').rstrip('/')
     parts = [p for p in norm.split('/') if p]
     if not parts:
         return 'empty path'
@@ -237,17 +282,25 @@ def is_forbidden_relpath(relpath, allow_installed_skills=False):
         return 'path traversal'
     if parts[0] == 'tools':
         return 'workspace runtime tools/'
-    if parts[0] == 'vendor' and norm not in VENDOR_ALLOWED_FILES:
-        return 'third-party vendor source %s (must not be redistributed)' % norm
-    for seg in parts[:-1]:
+    if parts[0] == 'vendor':
+        if is_dir:
+            if len(parts) > 1:
+                return 'third-party vendor source %s (must not be redistributed)' % norm
+        elif norm not in VENDOR_ALLOWED_FILES:
+            return 'third-party vendor source %s (must not be redistributed)' % norm
+    dir_parts = parts if is_dir else parts[:-1]
+    if parts[0] in FORBIDDEN_DIR_NAMES:
+        return 'forbidden directory %s' % parts[0]
+    for seg in dir_parts:
         if seg in FORBIDDEN_DIR_NAMES:
             return 'forbidden directory %s' % seg
-    base = parts[-1]
-    if base in FORBIDDEN_FILE_NAMES or (base.startswith('.env.') and base != '.env.example'):
-        return 'forbidden file %s' % base
-    for suf in FORBIDDEN_SUFFIXES:
-        if base.endswith(suf):
-            return 'forbidden suffix %s' % suf
+    if not is_dir:
+        base = parts[-1]
+        if base in FORBIDDEN_FILE_NAMES or (base.startswith('.env.') and base != '.env.example'):
+            return 'forbidden file %s' % base
+        for suf in FORBIDDEN_SUFFIXES:
+            if base.endswith(suf):
+                return 'forbidden suffix %s' % suf
     if parts[0] == 'skills' and len(parts) >= 2 and parts[1] not in BUILTIN_SKILLS:
         if not allow_installed_skills:
             return 'non-builtin installed skill skills/%s' % parts[1]
@@ -334,15 +387,34 @@ def verify_plugin_dir(plugin_dir, require_node=False, allow_installed_skills=Tru
     if patch_rel != './cordis.patch.yml':
         errors.append('package.json dsh.bundle.patch must be "./cordis.patch.yml" (got %r)' % patch_rel)
 
-    pjson_path = os.path.join(plugin_dir, 'plugin.json')
-    if os.path.isfile(pjson_path):
+    for rel_manifest in (
+        'plugin.json',
+        '.claude-plugin/plugin.json',
+        '.zcode-plugin/plugin.json',
+    ):
+        mpath = os.path.join(plugin_dir, rel_manifest)
+        if os.path.isfile(mpath):
+            try:
+                with open(mpath, encoding='utf-8') as f:
+                    mjson = json.load(f)
+                if mjson.get('version') != version:
+                    errors.append('version mismatch: package.json=%r vs %s=%r' % (version, rel_manifest, mjson.get('version')))
+            except Exception as e:
+                errors.append('invalid %s: %s' % (rel_manifest, e))
+
+    mkt_path = os.path.join(plugin_dir, '.claude-plugin', 'marketplace.json')
+    if os.path.isfile(mkt_path):
         try:
-            with open(pjson_path, encoding='utf-8') as f:
-                pjson = json.load(f)
-            if pjson.get('version') != version:
-                errors.append('version mismatch: package.json=%r vs plugin.json=%r' % (version, pjson.get('version')))
+            with open(mkt_path, encoding='utf-8') as f:
+                mkt = json.load(f)
+            for pitem in (mkt.get('plugins') or []):
+                if isinstance(pitem, dict) and pitem.get('version') != version:
+                    errors.append(
+                        'version mismatch: package.json=%r vs .claude-plugin/marketplace.json=%r'
+                        % (version, pitem.get('version'))
+                    )
         except Exception as e:
-            errors.append('invalid plugin.json: %s' % e)
+            errors.append('invalid .claude-plugin/marketplace.json: %s' % e)
 
     patch_path = os.path.join(plugin_dir, 'cordis.patch.yml')
     if not os.path.isfile(patch_path):
@@ -368,7 +440,7 @@ def verify_plugin_dir(plugin_dir, require_node=False, allow_installed_skills=Tru
         else:
             notes.append('node not found; skipped JS import check')
     elif os.path.isfile(idx):
-        rc = subprocess.run([node, '--check', idx], capture_output=True, text=True)
+        rc = subprocess.run([node, '--check', idx], capture_output=True, text=True, timeout=30)
         if rc.returncode != 0:
             errors.append('node --check index.js failed: %s' % (rc.stderr or rc.stdout).strip())
         else:
@@ -439,21 +511,31 @@ def verify_tgz(tgz_path, require_node=False, allow_installed_skills=False):
             members = tf.getmembers()
             file_count = 0
             for m in members:
-                name = m.name.lstrip('./')
-                if not name.startswith('package/'):
+                raw_name = m.name.replace('\\', '/')
+                if raw_name.startswith('/') or '..' in [p for p in raw_name.split('/') if p]:
+                    errors.append('tar member has unsafe path: %s' % m.name)
+                    continue
+                name = raw_name.lstrip('./')
+                if not (name == 'package' or name.startswith('package/')):
                     errors.append('tar member outside package/: %s' % m.name)
                     continue
-                rel = name[len('package/'):]
+                rel = name[len('package/'):] if name.startswith('package/') else ''
                 if not rel:
                     continue
                 if m.issym() or m.islnk():
                     errors.append('tar archive must not contain symlinks/hardlinks: %s' % rel)
                     continue
+                if not (m.isfile() or m.isdir()):
+                    errors.append('tar archive contains unsupported special member: %s' % rel)
+                    continue
+                reason = is_forbidden_relpath(
+                    rel, allow_installed_skills=allow_installed_skills, is_dir=m.isdir()
+                )
+                if reason:
+                    errors.append('forbidden tar member %s (%s)' % (rel, reason))
+                    continue
                 if m.isfile():
                     file_count += 1
-                    reason = is_forbidden_relpath(rel, allow_installed_skills=allow_installed_skills)
-                    if reason:
-                        errors.append('forbidden tar member %s (%s)' % (rel, reason))
             if errors:
                 return False, errors, notes
             try:
@@ -492,7 +574,7 @@ def pack(root, out_path=None, also_latest=False, require_node=False, include_ins
     files = collect_files(root, include_installed=include_installed)
     tmp_tgz = out_path + '.tmp.%d' % os.getpid()
     try:
-        with tarfile.open(tmp_tgz, 'w:gz', format=tarfile.USTAR_FORMAT) as tf:
+        with tarfile.open(tmp_tgz, 'w:gz', format=tarfile.PAX_FORMAT) as tf:
             for rel, abs_f in files:
                 st = os.stat(abs_f)
                 ti = tarfile.TarInfo(name='package/' + rel)
@@ -521,7 +603,13 @@ def pack(root, out_path=None, also_latest=False, require_node=False, include_ins
         alias = '%s-full.tgz' if include_installed else '%s.tgz'
         latest_path = os.path.join(os.path.dirname(out_path), alias % PLUGIN_NAME)
         if os.path.abspath(latest_path) != out_path:
-            shutil.copy2(out_path, latest_path)
+            tmp_latest = latest_path + '.tmp.%d' % os.getpid()
+            try:
+                shutil.copy2(out_path, tmp_latest)
+                os.replace(tmp_latest, latest_path)
+            finally:
+                if os.path.exists(tmp_latest):
+                    os.remove(tmp_latest)
 
     return {
         'name': PLUGIN_NAME,

@@ -23,12 +23,14 @@ import sys
 import tempfile
 import uuid
 
-from book_skill_common import ContractError
+from book_skill_common import ContractError, contained, slug
 from production_common import decode_result
 from worker_schema import for_packet
 
 DEFAULT_MODEL_FALLBACK = "configured model; not exposed in CLI events"
 ADAPTERS = ("codex", "claude", "agy", "custom")
+DEFAULT_TIMEOUT_SECONDS = 1800
+MAX_CLI_SCHEMA_BYTES = 128 * 1024
 
 SKILL_PREFIX_TEMPLATES = (
     ".agents/skills/{name}/",
@@ -243,11 +245,36 @@ def _emit_failure(process: subprocess.CompletedProcess | None, message: str = ""
             sys.stderr.write(process.stdout[-2000:])
 
 
-def _run_codex(packet: dict, host: bool, schema: dict | None, binary: str, model: str | None) -> tuple[int, dict | None]:
+def _mount_host_skill(packet: dict, directory: str, mount_roots: tuple[str, ...]) -> str:
+    """Validate skill_name and skill_dir strictly inside cwd before mounting into ephemeral temp dir."""
+    name = slug(packet.get("skill_name"))
+    raw_dir = packet.get("skill_dir")
+    if not isinstance(raw_dir, str) or not raw_dir.strip():
+        raise ContractError("skill_dir required for host loading")
+    source_skill = contained(Path.cwd(), raw_dir)
+    if not source_skill.is_dir():
+        raise ContractError(f"skill_dir is not a directory: {raw_dir}")
+    for mount_root in mount_roots:
+        target = contained(directory, f"{mount_root}/{name}")
+        shutil.copytree(source_skill, target)
+    return name
+
+
+def _compact_cli_schema(schema: dict) -> str:
+    encoded = json.dumps(schema, ensure_ascii=False, separators=(",", ":"))
+    if len(encoded.encode("utf-8")) > MAX_CLI_SCHEMA_BYTES:
+        raise ContractError(
+            f"CLI --json-schema payload ({len(encoded.encode('utf-8'))} bytes) exceeds {MAX_CLI_SCHEMA_BYTES} byte limit; "
+            "reshard task or use an adapter that reads schema files"
+        )
+    return encoded
+
+
+def _run_codex(
+    packet: dict, host: bool, schema: dict | None, binary: str, model: str | None, timeout: int
+) -> tuple[int, dict | None]:
     with tempfile.TemporaryDirectory(prefix="book-worker-") as directory:
-        if host:
-            name = packet["skill_name"]
-            shutil.copytree(Path.cwd() / packet["skill_dir"], Path(directory) / ".agents/skills" / name)
+        skill_name = _mount_host_skill(packet, directory, (".agents/skills",)) if host else None
         prompt = _build_prompt(packet, host)
         target = Path(directory) / ".answer.json" if host else Path(directory) / "answer.json"
         command = [binary, "exec", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only",
@@ -257,10 +284,13 @@ def _run_codex(packet: dict, host: bool, schema: dict | None, binary: str, model
         schema_file = None
         if schema:
             schema_file = Path(tempfile.mkdtemp(prefix="book-schema-")) / "response-schema.json"
-            schema_file.write_text(json.dumps(schema), encoding="utf-8")
+            schema_file.write_text(json.dumps(schema, separators=(",", ":")), encoding="utf-8")
             command.extend(["--output-schema", str(schema_file)])
         try:
-            process = subprocess.run(command + ["-"], input=prompt, text=True, capture_output=True)
+            process = subprocess.run(command + ["-"], input=prompt, text=True, capture_output=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _emit_failure(None, f"codex worker timed out after {timeout} seconds")
+            return 124, None
         finally:
             if schema_file is not None:
                 shutil.rmtree(schema_file.parent, ignore_errors=True)
@@ -304,9 +334,9 @@ def _run_codex(packet: dict, host: bool, schema: dict | None, binary: str, model
             "observed_tool_events": tool_events,
             "structured_output": schema is not None,
         }
-        if host:
+        if host and skill_name:
             executor["isolation"] = "fresh ephemeral CLI session in a new project holding only the relocated Skill; sandbox read-only"
-            executor["observed_reads"] = observed_reads(items, packet["skill_name"])
+            executor["observed_reads"] = observed_reads(items, skill_name)
         return 0, {"result": result, "executor": executor, "usage": usage}
 
 
@@ -432,20 +462,36 @@ def _parse_stream_or_json(stdout: str) -> tuple[dict | None, str | None, str | N
     return result_obj, session, detected_model, usage, tool_events, items, False
 
 
-def _run_claude(packet: dict, host: bool, schema: dict | None, binary: str, model: str | None) -> tuple[int, dict | None]:
+def _run_stream_adapter(
+    *,
+    adapter_name: str,
+    host_label: str,
+    base_args: list[str],
+    mount_roots: tuple[str, ...],
+    isolation_plain: str,
+    isolation_host: str,
+    packet: dict,
+    host: bool,
+    schema: dict | None,
+    binary: str,
+    model: str | None,
+    timeout: int,
+) -> tuple[int, dict | None]:
     with tempfile.TemporaryDirectory(prefix="book-worker-") as directory:
-        if host:
-            name = packet["skill_name"]
-            source_skill = Path.cwd() / packet["skill_dir"]
-            shutil.copytree(source_skill, Path(directory) / ".claude/skills" / name)
-            shutil.copytree(source_skill, Path(directory) / ".agents/skills" / name)
+        skill_name = _mount_host_skill(packet, directory, mount_roots) if host else None
         prompt = _build_prompt(packet, host)
-        command = [binary, "-p", "--output-format", "stream-json", "--verbose", "--no-session-persistence"]
+        command = [binary, *base_args]
         if model:
             command.extend(["--model", model])
         if schema:
-            command.extend(["--json-schema", json.dumps(schema, ensure_ascii=False)])
-        process = subprocess.run(command, input=prompt, text=True, capture_output=True, cwd=directory)
+            command.extend(["--json-schema", _compact_cli_schema(schema)])
+        try:
+            process = subprocess.run(
+                command, input=prompt, text=True, capture_output=True, cwd=directory, timeout=timeout
+            )
+        except subprocess.TimeoutExpired:
+            _emit_failure(None, f"{adapter_name} worker timed out after {timeout} seconds")
+            return 124, None
         if process.returncode:
             _emit_failure(process)
             return process.returncode, None
@@ -455,60 +501,66 @@ def _run_claude(packet: dict, host: bool, schema: dict | None, binary: str, mode
             _emit_failure(process, str(exc))
             return 1, None
         if is_error or result is None:
-            _emit_failure(process, "claude worker did not produce a valid JSON result")
+            _emit_failure(process, f"{adapter_name} worker did not produce a valid JSON result")
             return 1, None
         executor = {
-            "host": "claude-cli",
+            "host": host_label,
             "model": detected_model or model or DEFAULT_MODEL_FALLBACK,
             "session_id": session or f"ephemeral-{uuid.uuid4().hex}",
-            "isolation": "fresh ephemeral CLI session in an empty temp directory; input-only instruction",
+            "isolation": isolation_host if host else isolation_plain,
             "observed_tool_events": tool_events,
             "structured_output": schema is not None,
         }
-        if host:
-            executor["isolation"] = "fresh ephemeral CLI session in a new project holding only the relocated Skill"
-            executor["observed_reads"] = observed_reads(items, packet["skill_name"])
+        if host and skill_name:
+            executor["observed_reads"] = observed_reads(items, skill_name)
         return 0, {"result": result, "executor": executor, "usage": usage}
 
 
-def _run_agy(packet: dict, host: bool, schema: dict | None, binary: str, model: str | None) -> tuple[int, dict | None]:
-    with tempfile.TemporaryDirectory(prefix="book-worker-") as directory:
-        if host:
-            name = packet["skill_name"]
-            shutil.copytree(Path.cwd() / packet["skill_dir"], Path(directory) / ".agents/skills" / name)
-        prompt = _build_prompt(packet, host)
-        command = [binary, "-p", "--output-format", "stream-json", "--sandbox"]
-        if model:
-            command.extend(["--model", model])
-        if schema:
-            command.extend(["--json-schema", json.dumps(schema, ensure_ascii=False)])
-        process = subprocess.run(command, input=prompt, text=True, capture_output=True, cwd=directory)
-        if process.returncode:
-            _emit_failure(process)
-            return process.returncode, None
-        try:
-            result, session, detected_model, usage, tool_events, items, is_error = _parse_stream_or_json(process.stdout)
-        except ContractError as exc:
-            _emit_failure(process, str(exc))
-            return 1, None
-        if is_error or result is None:
-            _emit_failure(process, "agy worker did not produce a valid JSON result")
-            return 1, None
-        executor = {
-            "host": "agy-cli",
-            "model": detected_model or model or DEFAULT_MODEL_FALLBACK,
-            "session_id": session or f"ephemeral-{uuid.uuid4().hex}",
-            "isolation": "fresh ephemeral CLI session in an empty temp directory; sandbox enabled",
-            "observed_tool_events": tool_events,
-            "structured_output": schema is not None,
-        }
-        if host:
-            executor["isolation"] = "fresh ephemeral CLI session in a new project holding only the relocated Skill; sandbox enabled"
-            executor["observed_reads"] = observed_reads(items, packet["skill_name"])
-        return 0, {"result": result, "executor": executor, "usage": usage}
+def _run_claude(
+    packet: dict, host: bool, schema: dict | None, binary: str, model: str | None, timeout: int
+) -> tuple[int, dict | None]:
+    # Enforce hard CLI-level tool disabling outside the prompt when running non-host input-only tasks.
+    base_args = ["-p", "--output-format", "stream-json", "--verbose", "--no-session-persistence"]
+    if not host:
+        base_args.extend(["--tools", ""])
+    return _run_stream_adapter(
+        adapter_name="claude",
+        host_label="claude-cli",
+        base_args=base_args,
+        mount_roots=(".claude/skills", ".agents/skills"),
+        isolation_plain="fresh ephemeral CLI session in an empty temp directory; CLI tools disabled",
+        isolation_host="fresh ephemeral CLI session in a new project holding only the relocated Skill",
+        packet=packet,
+        host=host,
+        schema=schema,
+        binary=binary,
+        model=model,
+        timeout=timeout,
+    )
 
 
-def _run_custom(packet: dict, host: bool, schema: dict | None, custom_cmd: str, model: str | None) -> tuple[int, dict | None]:
+def _run_agy(
+    packet: dict, host: bool, schema: dict | None, binary: str, model: str | None, timeout: int
+) -> tuple[int, dict | None]:
+    return _run_stream_adapter(
+        adapter_name="agy",
+        host_label="agy-cli",
+        base_args=["-p", "--output-format", "stream-json", "--sandbox"],
+        mount_roots=(".agents/skills",),
+        isolation_plain="fresh ephemeral CLI session in an empty temp directory; sandbox enabled",
+        isolation_host="fresh ephemeral CLI session in a new project holding only the relocated Skill; sandbox enabled",
+        packet=packet,
+        host=host,
+        schema=schema,
+        binary=binary,
+        model=model,
+        timeout=timeout,
+    )
+
+
+def _run_custom(
+    packet: dict, host: bool, schema: dict | None, custom_cmd: str, model: str | None, timeout: int
+) -> tuple[int, dict | None]:
     try:
         argv = json.loads(custom_cmd)
     except ValueError as exc:
@@ -523,21 +575,26 @@ def _run_custom(packet: dict, host: bool, schema: dict | None, custom_cmd: str, 
         env["BOOK_WORKER_HOST_LOADING"] = "1" if host else "0"
         if model:
             env["BOOK_WORKER_MODEL"] = model
+        skill_name = None
         if host:
-            name = packet["skill_name"]
-            shutil.copytree(Path.cwd() / packet["skill_dir"], Path(directory) / ".agents/skills" / name)
+            skill_name = _mount_host_skill(packet, directory, (".agents/skills",))
             outbound = {k: packet[k] for k in ("instruction", "conversation")}
-            outbound.update({"loading": "host", "skill_name": name})
+            outbound.update({"loading": "host", "skill_name": skill_name})
         else:
             outbound = packet
         schema_file = None
         if schema:
             schema_file = Path(tempfile.mkdtemp(prefix="book-schema-")) / "response-schema.json"
-            schema_file.write_text(json.dumps(schema, ensure_ascii=False), encoding="utf-8")
+            schema_file.write_text(json.dumps(schema, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
             env["BOOK_WORKER_SCHEMA_FILE"] = str(schema_file)
         try:
-            process = subprocess.run(argv, input=json.dumps(outbound, ensure_ascii=False),
-                                     text=True, capture_output=True, cwd=directory, env=env)
+            process = subprocess.run(
+                argv, input=json.dumps(outbound, ensure_ascii=False),
+                text=True, capture_output=True, cwd=directory, env=env, timeout=timeout,
+            )
+        except subprocess.TimeoutExpired:
+            _emit_failure(None, f"custom worker timed out after {timeout} seconds")
+            return 124, None
         finally:
             if schema_file is not None:
                 shutil.rmtree(schema_file.parent, ignore_errors=True)
@@ -574,8 +631,8 @@ def _run_custom(packet: dict, host: bool, schema: dict | None, custom_cmd: str, 
             "observed_tool_events": raw_exec.get("observed_tool_events", []) if isinstance(raw_exec.get("observed_tool_events"), list) else [],
             "structured_output": raw_exec.get("structured_output", schema is not None),
         }
-        if host:
-            reads = set(observed_reads(raw_events, packet["skill_name"]))
+        if host and skill_name:
+            reads = set(observed_reads(raw_events, skill_name))
             if isinstance(raw_exec.get("observed_reads"), list):
                 reads.update(x for x in raw_exec["observed_reads"] if isinstance(x, str) and x.strip())
             executor["observed_reads"] = sorted(reads)
@@ -584,6 +641,11 @@ def _run_custom(packet: dict, host: bool, schema: dict | None, custom_cmd: str, 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     default_adapter = os.environ.get("BOOK_WORKER_ADAPTER") or "codex"
+    raw_timeout = os.environ.get("BOOK_WORKER_TIMEOUT")
+    try:
+        default_timeout = int(raw_timeout) if raw_timeout else DEFAULT_TIMEOUT_SECONDS
+    except ValueError:
+        default_timeout = DEFAULT_TIMEOUT_SECONDS
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--adapter", choices=ADAPTERS, default=default_adapter,
                     help="Worker adapter (default: BOOK_WORKER_ADAPTER or codex)")
@@ -593,9 +655,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                     help="Optional model name forwarded to CLI and used if events omit model")
     ap.add_argument("--custom-cmd", default=None,
                     help="JSON argv array for custom adapter (only valid with --adapter custom)")
+    ap.add_argument("--timeout", type=int, default=default_timeout,
+                    help=f"Hard wall timeout in seconds (default: BOOK_WORKER_TIMEOUT or {DEFAULT_TIMEOUT_SECONDS})")
     args = ap.parse_args(argv)
     if args.adapter not in ADAPTERS:
         ap.error(f"unsupported BOOK_WORKER_ADAPTER: {args.adapter!r}")
+    if args.timeout <= 0:
+        ap.error("--timeout must be a positive integer")
     if args.adapter == "custom":
         args.custom_cmd = args.custom_cmd or os.environ.get("BOOK_WORKER_CUSTOM_CMD")
         if not args.custom_cmd:
@@ -612,14 +678,18 @@ def main(argv: list[str] | None = None) -> int:
     schema = for_packet(packet)
     binary = args.binary or args.adapter
 
-    if args.adapter == "codex":
-        rc, envelope = _run_codex(packet, host, schema, binary, args.model)
-    elif args.adapter == "claude":
-        rc, envelope = _run_claude(packet, host, schema, binary, args.model)
-    elif args.adapter == "agy":
-        rc, envelope = _run_agy(packet, host, schema, binary, args.model)
-    else:
-        rc, envelope = _run_custom(packet, host, schema, args.custom_cmd, args.model)
+    try:
+        if args.adapter == "codex":
+            rc, envelope = _run_codex(packet, host, schema, binary, args.model, args.timeout)
+        elif args.adapter == "claude":
+            rc, envelope = _run_claude(packet, host, schema, binary, args.model, args.timeout)
+        elif args.adapter == "agy":
+            rc, envelope = _run_agy(packet, host, schema, binary, args.model, args.timeout)
+        else:
+            rc, envelope = _run_custom(packet, host, schema, args.custom_cmd, args.model, args.timeout)
+    except ContractError as exc:
+        _emit_failure(None, str(exc))
+        return 2
 
     if rc or envelope is None:
         return rc or 1

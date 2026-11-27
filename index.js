@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import {
   existsSync,
   readdirSync,
@@ -31,6 +32,49 @@ function unquoteYamlScalar(value) {
   return trimmed
 }
 
+function extractFrontmatterField(frontmatter, key) {
+  const lines = frontmatter.split(/\r?\n/)
+  const pattern = new RegExp(`^${key}:\\s*(.*)$`)
+  for (let i = 0; i < lines.length; i += 1) {
+    const match = lines[i].match(pattern)
+    if (!match) continue
+    const raw = match[1].trim()
+    if (['>', '>-', '>+', '|', '|-', '|+'].includes(raw)) {
+      const folded = raw.startsWith('>')
+      const block = []
+      for (let j = i + 1; j < lines.length; j += 1) {
+        const cont = lines[j]
+        if (!cont.trim()) {
+          block.push('')
+          continue
+        }
+        if (cont.startsWith(' ') || cont.startsWith('\t')) {
+          block.push(folded ? cont.trim() : cont.replace(/^[ \t]+/, ''))
+          continue
+        }
+        break
+      }
+      while (block.length > 0 && block[block.length - 1] === '') {
+        block.pop()
+      }
+      return folded
+        ? block.filter(Boolean).join(' ').trim()
+        : block.join('\n').trim()
+    }
+    return unquoteYamlScalar(raw)
+  }
+  return null
+}
+
+function contentDigest(...parts) {
+  const h = createHash('sha256')
+  for (const part of parts) {
+    h.update(String(part ?? ''))
+    h.update('\0')
+  }
+  return h.digest('hex')
+}
+
 export function parseSkillMarkdown(markdown) {
   const match = markdown.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)([\s\S]*)$/)
   if (!match) {
@@ -38,21 +82,15 @@ export function parseSkillMarkdown(markdown) {
   }
 
   const [, frontmatter, content] = match
-  const nameMatch = frontmatter.match(/^name:\s*(.+)$/m)
-  const descriptionMatch = frontmatter.match(/^description:\s*(.+)$/m)
+  const skillName = extractFrontmatterField(frontmatter, 'name')
+  const description = extractFrontmatterField(frontmatter, 'description')
 
-  if (!nameMatch || !descriptionMatch) {
+  if (!skillName || !description) {
     throw new Error('SKILL.md frontmatter must contain name and description')
   }
 
-  const skillName = unquoteYamlScalar(nameMatch[1])
   if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(skillName)) {
     throw new Error(`Invalid DSH skill name: ${skillName}`)
-  }
-
-  const description = unquoteYamlScalar(descriptionMatch[1])
-  if (!description) {
-    throw new Error(`Empty description in SKILL.md for skill: ${skillName}`)
   }
 
   return {
@@ -206,10 +244,10 @@ export function discoverPluginAgents(rootDir = PLUGIN_ROOT) {
       const fmMatch = raw.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)([\s\S]*)$/)
       if (fmMatch) {
         const [, fm, body] = fmMatch
-        const nm = fm.match(/^name:\s*(.+)$/m)
-        const dm = fm.match(/^description:\s*(.+)$/m)
-        if (nm) agentName = unquoteYamlScalar(nm[1])
-        if (dm) description = unquoteYamlScalar(dm[1])
+        const fmName = extractFrontmatterField(fm, 'name')
+        const fmDesc = extractFrontmatterField(fm, 'description')
+        if (fmName) agentName = fmName
+        if (fmDesc) description = fmDesc
         content = body
       }
       if (!isValidSlug(agentName) || usedNames.has(agentName)) continue
@@ -230,8 +268,6 @@ export function loadPluginSkills(rootDir = PLUGIN_ROOT) {
   return discoverPluginSkills(rootDir)
 }
 
-export const SKILLS = discoverPluginSkills(PLUGIN_ROOT)
-export const AGENTS = discoverPluginAgents(PLUGIN_ROOT)
 export const name = PLUGIN_NAME
 export const inject = ['skills']
 
@@ -240,6 +276,8 @@ export function apply(ctx, options = {}) {
   const enableWatch = options.watch !== false
   const activeSkills = new Map() // name -> { key, dispose }
   const activeAgents = new Map() // name -> { key, dispose }
+  const watchers = new Map() // targetDir -> FSWatcher
+  let debounceTimer = null
 
   function registerOneSkill(skill) {
     return ctx.skills.register({
@@ -256,11 +294,61 @@ export function apply(ctx, options = {}) {
     })
   }
 
+  const scheduleSync = () => {
+    if (debounceTimer) clearTimeout(debounceTimer)
+    debounceTimer = setTimeout(() => {
+      debounceTimer = null
+      try {
+        syncAll()
+      } catch {
+        // Never crash the host process on transient mid-write filesystem states.
+      }
+    }, 150)
+    if (typeof debounceTimer.unref === 'function') {
+      debounceTimer.unref()
+    }
+  }
+
+  function reconcileWatchers(skillDirs) {
+    if (!enableWatch) return
+    const desired = new Set([
+      path.join(rootDir, 'skills'),
+      path.join(rootDir, 'books', 'installed-skills'),
+      path.join(rootDir, '.agents', 'skills'),
+      path.join(rootDir, 'agents'),
+      path.join(rootDir, '.agents', 'agents'),
+      ...skillDirs,
+    ])
+    for (const [dir, w] of watchers.entries()) {
+      if (!desired.has(dir) || !existsSync(dir) || !safeIsDir(dir)) {
+        try {
+          w.close()
+        } catch {}
+        watchers.delete(dir)
+      }
+    }
+    for (const target of desired) {
+      if (watchers.has(target) || !existsSync(target) || !safeIsDir(target)) continue
+      try {
+        const w = fsWatch(target, { persistent: false }, scheduleSync)
+        w.on('error', () => {
+          watchers.delete(target)
+        })
+        watchers.set(target, w)
+      } catch {
+        // Watching is best-effort; startup scan always succeeds.
+      }
+    }
+  }
+
   function syncAll() {
+    const discoveredSkills = discoverPluginSkills(rootDir)
     const nextSkills = new Map()
-    for (const skill of discoverPluginSkills(rootDir)) {
-      const key = `${skill.resourceBase.path}\0${skill.description}\0${skill.content.length}`
+    const watchSkillDirs = []
+    for (const skill of discoveredSkills) {
+      const key = contentDigest(skill.resourceBase.path, skill.description, skill.content)
       nextSkills.set(skill.name, { skill, key })
+      watchSkillDirs.push(skill.resourceBase.path)
     }
 
     // Dispose removed or changed skills
@@ -283,7 +371,7 @@ export function apply(ctx, options = {}) {
     if (ctx.agents && typeof ctx.agents.register === 'function') {
       const nextAgents = new Map()
       for (const agent of discoverPluginAgents(rootDir)) {
-        const key = `${agent.path}\0${agent.description}\0${agent.content.length}`
+        const key = contentDigest(agent.path, agent.description, agent.content)
         nextAgents.set(agent.name, { agent, key })
       }
       for (const [agentName, entry] of activeAgents.entries()) {
@@ -306,58 +394,23 @@ export function apply(ctx, options = {}) {
         activeAgents.set(agentName, { key, dispose })
       }
     }
+
+    reconcileWatchers(watchSkillDirs)
   }
 
   syncAll()
-
-  const watchers = []
-  let debounceTimer = null
-  const scheduleSync = () => {
-    if (debounceTimer) clearTimeout(debounceTimer)
-    debounceTimer = setTimeout(() => {
-      debounceTimer = null
-      try {
-        syncAll()
-      } catch {
-        // Never crash the host process on transient mid-write filesystem states.
-      }
-    }, 150)
-    if (typeof debounceTimer.unref === 'function') {
-      debounceTimer.unref()
-    }
-  }
-
-  if (enableWatch) {
-    const watchTargets = [
-      path.join(rootDir, 'skills'),
-      path.join(rootDir, 'books', 'installed-skills'),
-      path.join(rootDir, '.agents', 'skills'),
-      path.join(rootDir, 'agents'),
-      path.join(rootDir, '.agents', 'agents'),
-    ]
-    for (const target of watchTargets) {
-      if (!existsSync(target) || !safeIsDir(target)) continue
-      try {
-        const w = fsWatch(target, { persistent: false }, scheduleSync)
-        w.on('error', () => {})
-        watchers.push(w)
-      } catch {
-        // Watching is best-effort; startup scan always succeeds.
-      }
-    }
-  }
 
   return () => {
     if (debounceTimer) {
       clearTimeout(debounceTimer)
       debounceTimer = null
     }
-    for (const w of watchers) {
+    for (const w of watchers.values()) {
       try {
         w.close()
       } catch {}
     }
-    watchers.length = 0
+    watchers.clear()
     for (const entry of activeSkills.values()) {
       if (typeof entry.dispose === 'function') entry.dispose()
     }

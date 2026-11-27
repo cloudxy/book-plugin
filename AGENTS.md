@@ -36,7 +36,7 @@ book-workflow/
 | zcode | 本目录（`plugins.dirs` 直注册；其他机器可克隆到 `~/.zcode/local-plugins/book-workflow` 再注册该克隆） | `/book`、`/book-audit`、`/book-diagram` |
 | dsh | `package.json` + `cordis.patch.yml` + `index.js`（动态发现并监听内置技能 + `books/installed-skills/` 已安装蒸馏技能 + `agents/*.md`；`make dsh-install` 一键安装同步，`make dsh-pack` / `make dsh-pack-full` 打包 `.tgz` 供 `dsh plugin add`） | `book-workflow`、`book`、`book-audit`、`book-diagram` 及全部已安装蒸馏技能与新增 agent |
 
-项目级入口随仓库存在；在本目录启动相应 CLI 的新会话，完成宿主首次要求的项目信任后即可使用。四端均可直接描述“拆书/蒸馏并审计”，按 `skills/book-workflow/SKILL.md` 执行。Claude 通过 `CLAUDE.md` 引入本文件。更改入口后开新会话刷新发现结果。
+项目级入口随仓库存在；在本目录启动相应 CLI 的新会话，完成宿主首次要求的项目信任后即可使用。六端均可直接描述“拆书/蒸馏并审计”，按 `skills/book-workflow/SKILL.md` 执行。Claude 通过 `CLAUDE.md` 引入本文件。更改入口后开新会话刷新发现结果。
 
 Codex 若显示插件命名空间，按 `/skills` 中的完整名称调用，例如 `$book-workflow:book`（本机当前发现名），仍是仓内同一份技能。
 
@@ -58,7 +58,7 @@ Codex 若显示插件命名空间，按 `/skills` 中的完整名称调用，例
 
 ## 维护纪律
 
-- **单一事实源**：skills/commands/bridge/vendor 只在本目录改；五端挂载点全是软链或清单，改完即更新，无副本同步。
+- **单一事实源**：skills/commands/bridge/vendor 只在本目录改；六端挂载点全是软链或清单，改完即更新，无副本同步。
 - **同步走 GitHub**：上游 `cloudxy/book-plugin`；改动 `git pull → commit → push`（pre-commit 钩子兜底拦截私有内容）。其他机器是否克隆、克隆到哪里，由各机器自定。
 - **第三方可选依赖管理**：本仓库**不直接存放或分发**任何第三方开源项目源码，`vendor/` 仅保留 `vendor/README.md`（安装指引）与 `vendor/UPSTREAM.json`（参考提交与协议清单）；使用者审阅许可证后自行决定是否下载到 `vendor/<名>/`（已被 `.gitignore`/`.zcodeignore`/`.githooks/pre-commit` 忽略并拦截）。更新参考版本时同步 `vendor/UPSTREAM.json` 与 `vendor/README.md`，运行 `make doctor && make e2e` 回归。
 - **回归**：`make e2e`（unittest discover 全量：闸门 e2e + thinking/persona/pipeline/production/vendor 合同 + 覆盖映射闸）+ `make doctor`。合成结构测试不能冒充真实书籍或人物 Skill 的效果通过；真实产物及验收记录留私有目录。测试分层、不变量与决策记录见 [docs/designs/testing/test-architecture.md](docs/designs/testing/test-architecture.md)；新增 bridge 模块须同步 `tests/COVERAGE.md`，否则 `make e2e` 红。

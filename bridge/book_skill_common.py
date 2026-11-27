@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import tempfile
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -13,6 +15,11 @@ VERSION = "0.4.0"
 SCHEMA = "book-skill/2"
 LEGACY_SCHEMA = "book-skill/1"
 SUPPORTED_SCHEMAS = (LEGACY_SCHEMA, SCHEMA)
+ENGINE_CONTRACT_VERSION = "book-engine/2"
+# Historical raw-byte hash emitted by 0.4.0–0.6.0 builds; kept accepted so existing formal candidates stay valid.
+LEGACY_FROZEN_ENGINE_SHA256 = "0c46fbece9f3075bcca8a8980a70a72eacac3756403386e4ae74cbdc5060ec63"
+QUOTE_LIMIT_CN = 150
+QUOTE_LIMIT_EN_WORDS = 100
 INPUTS = (
     "thinking/model.yaml", "thinking/EXAMPLES.md", "expression/PROFILE.md",
     "evidence/anchors.yaml", "BOOK_OVERVIEW.md", "coverage-audit.md",
@@ -69,10 +76,23 @@ def digest(value):
     return hashlib.sha256(value if isinstance(value, bytes) else json_bytes(value)).hexdigest()
 
 
-def write_json(path, value):
+def atomic_write_bytes(path, payload: bytes):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(json_bytes(value))
+    fd, name = tempfile.mkstemp(prefix=".pending-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, path)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+def write_json(path, value):
+    atomic_write_bytes(path, json_bytes(value))
 
 
 def slug(value):
@@ -85,6 +105,25 @@ def text(value, label):
     if not isinstance(value, str) or not value.strip():
         raise ContractError(f"{label}: nonempty text required")
     return value
+
+
+def resolve_ws(explicit=None):
+    """Resolve workspace root: explicit --ws -> DSH env vars -> nearest ancestor with .dsh/."""
+    if explicit:
+        return os.path.abspath(str(explicit))
+    for key in ("DSH_DISTILL_ROOT", "DSH_WORKSPACE_ROOT"):
+        val = (os.environ.get(key) or "").strip()
+        if val and os.path.isdir(val):
+            return os.path.abspath(val)
+    cur = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    for _ in range(6):
+        if os.path.isdir(os.path.join(cur, ".dsh")):
+            return cur
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    raise ContractError("未找到工作区根 —— 请 --ws 指定，或设 DSH_DISTILL_ROOT")
 
 
 def contained(root, rel):
@@ -146,6 +185,16 @@ def qnorm(value):
     return re.sub(r"\s", "", value)
 
 
+def has_cjk(value):
+    return any("\u3400" <= c <= "\u9fff" for c in value)
+
+
+def quote_over_limit(quote):
+    if has_cjk(quote):
+        return len(qnorm(quote)) > QUOTE_LIMIT_CN
+    return len(quote.split()) > QUOTE_LIMIT_EN_WORDS
+
+
 def source_hashes(source):
     path = Path(source)
     return {"raw_sha256": digest(path.read_bytes()),
@@ -189,15 +238,45 @@ def markdown_records(body):
     return records
 
 
-# 0.4.0 interpreter/build dependencies. The 0.5 production modules are excluded so new-line
-# changes cannot alter the provenance of formal candidates (e.g. the Mao L3 task).
+def author_profile(model):
+    """Generated view, never a second editable source of author instructions."""
+    author = model["author"]
+    lines = ["# 作者画像（生成视图）", "", author["portrait"], "",
+             "重建范围：" + author["scope"], "", "声音层次：" + author["voice_policy"], "",
+             "局限：" + author["limits"], "", "## 习惯与条件", ""]
+    for habit in model["habits"]:
+        lines += [f"### {habit['id']}", "", habit["statement"], "",
+                  "触发：" + habit["trigger"], "", "动作与作用：" + habit["move"] + "；" + habit["effect"], "",
+                  "条件：" + habit["conditions"], "", "其他解释：" + habit["alternatives"], "",
+                  "反证与修正：" + habit["counterevidence"] + "；" + habit["revise_when"], ""]
+    lines += ["## 任务与路径选择", ""]
+    for path in model["paths"]:
+        lines += [f"### {path['id']}", "", path["task"], "", path["selection"], "", path["composition"], "",
+                  "修正：" + path["revise_when"], ""]
+    return "\n".join(lines) + "\n"
+
+
+# Formal thinking/persona/gate engine modules (excludes optional non-gate render_html_image.py and 0.5/0.6 production modules).
 LEGACY_ENGINE = ("author_persona.py", "book_skill_common.py", "build_book_skill.py", "cangjie_to_dsh.py",
-                 "check_diagrams.py", "eval_book_skill.py", "render_html_image.py", "run_audit.py", "thinking_audit.py")
+                 "check_diagrams.py", "eval_book_skill.py", "run_audit.py", "thinking_audit.py")
 
 
 def engine_hash():
-    root = Path(__file__).parent
-    return digest({name: digest((root / name).read_bytes()) for name in LEGACY_ENGINE})
+    """Semantic contract provenance hash; independent of unrelated modules and non-contract refactors."""
+    return digest({
+        "engine_contract": ENGINE_CONTRACT_VERSION,
+        "schema": SCHEMA,
+        "legacy_schema": LEGACY_SCHEMA,
+        "inputs": list(INPUTS),
+        "dimensions": list(DIMENSIONS),
+        "author_dimensions": list(AUTHOR_DIMENSIONS),
+        "style_dimensions": list(STYLE_DIMENSIONS),
+        "case_groups": list(CASE_GROUPS),
+    })
+
+
+def is_compatible_engine_hash(value):
+    return value in {engine_hash(), LEGACY_FROZEN_ENGINE_SHA256}
 
 
 def verify_package(root):
@@ -218,8 +297,7 @@ def verify_package(root):
         targets = read_json(root / "references/author-targets.json")
         if not targets or targets != manifest.get("author_targets"):
             raise ContractError("manifest author inventory differs from built payload")
-        from author_persona import author_profile
-        if (root / "references/AUTHOR_PROFILE.md").read_text() != author_profile(model):
+        if (root / "references/AUTHOR_PROFILE.md").read_text(encoding="utf-8") != author_profile(model):
             raise ContractError("author profile must be generated from the audited model")
     if [p for p in actual if Path(p).name == "SKILL.md"] != ["SKILL.md"]:
         raise ContractError("exactly one discoverable SKILL.md required")

@@ -1,5 +1,6 @@
 """Structured-output contracts for the optional command adapter."""
 from distill_skill import KINDS, REALITY, REPAIR_CATEGORIES, SEVERITIES, VOICES
+from production_common import SYNTH_KINDS
 from production_stages import AUDIT_PROBLEMS, ENTRY_STATUS, REPAIR_STAGES, RISK_FLAGS
 
 BASE_DIMENSIONS = ("fidelity", "application", "utility")
@@ -109,7 +110,7 @@ def for_packet(packet):
         return obj({"decisions": obj({uid: decision for uid in packet["items"]}), "notes": TEXT})
     if stage == "synthesize-plan" or contract == "synthesize-plan/1":
         return _synthesize_plan()
-    if stage in {"synthesize", "synthesize-detail"}:
+    if stage in SYNTH_KINDS:
         return _synthesis(packet)
     if stage == "review-coverage" or contract == "review-coverage/1":
         return obj({"blocking_issues": TEXTS, "advisory_notes": TEXTS, "repairs": REPAIRS_V3,

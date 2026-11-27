@@ -12,12 +12,14 @@ from pathlib import Path
 
 import yaml
 
-from book_skill_common import (ContractError, SCHEMA, VERSION, bridge_state, contained,
-    digest, engine_hash, input_snapshot, json_bytes, procedure_hash, source_hashes, read_json, read_yaml, section,
-    slug, tree_hashes, verify_package, write_json)
+from book_skill_common import (ContractError, SCHEMA, VERSION, atomic_write_bytes, author_profile,
+    bridge_state, contained, digest, engine_hash, input_snapshot, is_compatible_engine_hash, json_bytes,
+    procedure_hash, read_json, read_yaml, section, slug, source_hashes, tree_hashes, verify_package, write_json)
+from eval_book_skill import report_run
 from thinking_audit import audit, validate
 
 PLUGIN = Path(__file__).resolve().parents[1]
+SUBPROCESS_TIMEOUT = 300
 
 RUNTIME = """## 运用方式
 
@@ -101,13 +103,13 @@ def build_candidate(book, source, ws, review=None, task=None):
         manifest = verify_package(previous)
         if (manifest.get("input_sha256") != data["input_sha256"]
                 or manifest.get("source_review_sha256") != reviewed["review_sha256"]
-                or manifest.get("engine_sha256") != engine_hash()
+                or not is_compatible_engine_hash(manifest.get("engine_sha256"))
                 or (receipt["status"] != "not_applicable"
                     and manifest["procedures"].get("gate_receipt_sha256") != digest(receipt))):
             raise ContractError("existing candidate provenance is stale")
-        (book / "thinking/CORE.md").write_bytes((previous / "references/thinking/CORE.md").read_bytes())
+        atomic_write_bytes(book / "thinking/CORE.md", (previous / "references/thinking/CORE.md").read_bytes())
         if model["schema_version"] == SCHEMA:
-            (book / "AUTHOR_PROFILE.md").write_bytes((previous / "references/AUTHOR_PROFILE.md").read_bytes())
+            atomic_write_bytes(book / "AUTHOR_PROFILE.md", (previous / "references/AUTHOR_PROFILE.md").read_bytes())
         return previous
     files = {}
     def add(rel, content):
@@ -122,7 +124,6 @@ def build_candidate(book, source, ws, review=None, task=None):
     core = model["core"]["text"].strip()
     add("references/thinking/CORE.md", "# 思想核心\n\n" + core + "\n")
     if model["schema_version"] == SCHEMA:
-        from author_persona import author_profile
         add("references/reading/episodes.yaml", contained(book, "reading/episodes.yaml").read_bytes())
         add("references/AUTHOR_PROFILE.md", author_profile(model))
         add("references/author-targets.json", json_bytes(data["author_targets"]))
@@ -134,10 +135,13 @@ def build_candidate(book, source, ws, review=None, task=None):
         if dependency.exists():
             # Never modify an upstream released tree. Each dependency is built once.
             raise ContractError(f"dependency already exists; choose new inputs or inspect {dependency}")
-        cmd = [sys.executable, str(PLUGIN / "vendor/cangjie-skill/scripts/cangjie.py"),
+        cangjie_cli = PLUGIN / "vendor/cangjie-skill/scripts/cangjie.py"
+        if not cangjie_cli.is_file():
+            raise ContractError("optional vendor/cangjie-skill is not installed; see vendor/README.md")
+        cmd = [sys.executable, str(cangjie_cli),
                "compile", "--bundle", str(book / ".cangjie/capabilities"),
                "--out", str(dependency), "--output", "single"]
-        result = subprocess.run(cmd, text=True, capture_output=True)
+        result = subprocess.run(cmd, text=True, capture_output=True, timeout=SUBPROCESS_TIMEOUT)
         (build_root / "upstream-build.log").write_text(result.stdout + result.stderr)
         if result.returncode:
             raise ContractError("upstream compile failed; see private upstream-build.log")
@@ -207,15 +211,14 @@ def build_candidate(book, source, ws, review=None, task=None):
     write_json(package / "book-workflow-manifest.json", manifest)
     verify_package(package)
     # CORE is a generated view; edits never create another source of truth.
-    (book / "thinking/CORE.md").write_bytes(files["references/thinking/CORE.md"])
+    atomic_write_bytes(book / "thinking/CORE.md", files["references/thinking/CORE.md"])
     if "references/AUTHOR_PROFILE.md" in files:
-        (book / "AUTHOR_PROFILE.md").write_bytes(files["references/AUTHOR_PROFILE.md"])
+        atomic_write_bytes(book / "AUTHOR_PROFILE.md", files["references/AUTHOR_PROFILE.md"])
     write_json(build_root / "source-audit.json", reviewed)
     return package
 
 
 def publish(candidate, acceptance, out, replace=False):
-    from eval_book_skill import report_run
     candidate, out = Path(candidate).resolve(), Path(out).absolute()
     manifest = verify_package(candidate)
     accepted = read_json(acceptance)
@@ -262,10 +265,13 @@ def compile_procedures(book, ws, out, output="auto", source=None, task=None):
         source = read_json(ws / ".work" / slug(task) / "bridge-manifest.json")["source"]
     if check_procedures(book, source, ws, task)["status"] != "passed":
         raise ContractError("no audited procedure Bundle")
-    command = [sys.executable, str(PLUGIN / "vendor/cangjie-skill/scripts/cangjie.py"),
+    cangjie_cli = PLUGIN / "vendor/cangjie-skill/scripts/cangjie.py"
+    if not cangjie_cli.is_file():
+        raise ContractError("optional vendor/cangjie-skill is not installed; see vendor/README.md")
+    command = [sys.executable, str(cangjie_cli),
                "compile", "--bundle", str(book / ".cangjie/capabilities"),
                "--out", str(out), "--output", output]
-    return subprocess.run(command).returncode
+    return subprocess.run(command, timeout=SUBPROCESS_TIMEOUT).returncode
 
 
 def main():

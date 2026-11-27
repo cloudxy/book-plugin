@@ -7,13 +7,17 @@
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
+import re
 
-from book_skill_common import read_json, slug, write_json
+from book_skill_common import ContractError, read_json, slug, write_json
+from production_store import inspect_status
+
+IGNORED_BOOK_DIRS = frozenset({"portfolio", "installed-skills"})
 
 
 def read_tier(state_path):
-    import re
     if not state_path.is_file():
         return None
     match = re.search(r"^档位:\s*(L[123])\s*$", state_path.read_text(encoding="utf-8"), re.M)
@@ -22,8 +26,7 @@ def read_tier(state_path):
 
 def book_state(ws, book):
     if (book / "pipeline/state.json").is_file():
-        from production import status as production_status
-        current = production_status(book / "pipeline")
+        current = inspect_status(book / "pipeline")
         return {"slug": book.name, "tier": current.get("lifecycle", {}).get("target_tier", "L2"), "l1_started": True,
                 "l1_gates": "not-used", "l2_started": "package" in current, "source_gates": current["status"],
                 "lifecycle": current.get("lifecycle", {}).get("stage"), "production": current}
@@ -69,11 +72,23 @@ def next_action(state):
     return "验收/发布：按 references/evaluate-and-publish.md（L3 含用户口吻审阅）"
 
 
+def _is_book_dir(path: Path) -> bool:
+    if not path.is_dir() or path.name.startswith(".") or path.name in IGNORED_BOOK_DIRS:
+        return False
+    if (path / "pipeline/state.json").is_file():
+        return True
+    try:
+        slug(path.name)
+    except ContractError:
+        return False
+    return True
+
+
 def status(ws, tier=None, slugs=None):
     books = []
     root = Path(ws) / "books"
     if root.is_dir():
-        for book in sorted(p for p in root.iterdir() if p.is_dir() and p.name != "portfolio"):
+        for book in sorted(p for p in root.iterdir() if _is_book_dir(p)):
             state = book_state(ws, book)
             if slugs and state["slug"] not in slugs:
                 continue
@@ -89,15 +104,19 @@ def main():
     ap.add_argument("--ws", required=True, type=Path)
     ap.add_argument("--tier", choices=("L1", "L2", "L3"))
     ap.add_argument("--slug", action="append", help="只看指定书，可多次")
+    ap.add_argument("--json", action="store_true", dest="as_json", help="以 JSON 输出结果")
     args = ap.parse_args()
     books = status(args.ws, args.tier, args.slug)
+    path = Path(args.ws) / ".work" / "batch-status.json"
+    write_json(path, books)
+    if args.as_json:
+        print(json.dumps(books, ensure_ascii=False, indent=2))
+        return 0
     for state in books:
         print(f"{state['slug']:<24} 档位={state['tier'] or '?'}  L1闸={state['l1_gates'] or '-'}  "
               f"来源闸={state['source_gates'] or '-'}  下一步: {state['next']}")
     if not books:
         print("（无匹配的书目录）")
-    path = Path(args.ws) / ".work" / "batch-status.json"
-    write_json(path, books)
     print(f"— {path}")
     return 0
 

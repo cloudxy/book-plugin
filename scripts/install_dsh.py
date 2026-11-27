@@ -30,6 +30,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
@@ -93,13 +94,40 @@ def _read_json_safe(path):
         return None
 
 
+def _atomic_write_text(path, content):
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix='.pending-', dir=parent)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
 def _write_json(path, data):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + '.tmp.%d' % os.getpid()
-    with open(tmp, 'w', encoding='utf-8') as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-        f.write('\n')
-    os.replace(tmp, path)
+    _atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2) + '\n')
+
+
+def _is_under_any(target, roots):
+    try:
+        real_target = os.path.realpath(target)
+    except OSError:
+        return False
+    for r in roots:
+        if not r:
+            continue
+        try:
+            real_r = os.path.realpath(r)
+            if os.path.commonpath([real_target, real_r]) == real_r:
+                return True
+        except (OSError, ValueError):
+            continue
+    return False
 
 
 def _ledger_path(dsh_home, ws=None):
@@ -146,8 +174,7 @@ def sync_dsh_agents_md(dsh_home, repo_dir, skills, agents, remove=False, dry_run
             return {'path': path, 'changed': False}
         updated = pattern.sub('', existing).rstrip() + '\n'
         if not dry_run:
-            with open(path, 'w', encoding='utf-8') as f:
-                f.write(updated)
+            _atomic_write_text(path, updated)
         return {'path': path, 'changed': True, 'removed': True}
 
     block = _render_agents_md_block(repo_dir, skills, agents)
@@ -160,9 +187,7 @@ def sync_dsh_agents_md(dsh_home, repo_dir, skills, agents, remove=False, dry_run
 
     changed = updated != existing
     if changed and not dry_run:
-        os.makedirs(dsh_home, exist_ok=True)
-        with open(path, 'w', encoding='utf-8') as f:
-            f.write(updated)
+        _atomic_write_text(path, updated)
     return {'path': path, 'changed': changed}
 
 
@@ -320,7 +345,7 @@ def install_plugin_mode(repo_dir, dsh_bin, dsh_home, profile=None, tgz=None,
     if dry_run:
         return {'mode': 'plugin', 'dry_run': True, 'target': target_arg, 'tgz': None if use_link else target_arg, 'command': cmd}
 
-    r = subprocess.run(cmd, capture_output=True, text=True, env=env)
+    r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=120)
     if r.returncode != 0:
         raise RuntimeError('`%s` 执行失败（rc=%d）：\n%s' % (
             ' '.join(cmd), r.returncode, (r.stderr or r.stdout).strip()))
@@ -342,19 +367,30 @@ def install_plugin_mode(repo_dir, dsh_bin, dsh_home, profile=None, tgz=None,
 
 
 def _copy_self_contained_plugin(repo_dir, dest_dir, include_installed=True):
-    """Copy allowlisted plugin files (+ optionally installed skills) into dest_dir."""
-    tmp_dir = dest_dir + '.tmp.%d' % os.getpid()
-    if os.path.exists(tmp_dir):
-        shutil.rmtree(tmp_dir)
-    os.makedirs(tmp_dir, exist_ok=True)
+    """Copy allowlisted plugin files (+ optionally installed skills) into dest_dir with rollback-safe swap."""
+    parent = os.path.dirname(os.path.abspath(dest_dir))
+    os.makedirs(parent, exist_ok=True)
+    base = os.path.basename(dest_dir)
+    tmp_dir = tempfile.mkdtemp(prefix=base + '.tmp.', dir=parent)
+    backup_dir = None
     try:
         for rel, abs_f in pack_dsh.collect_files(repo_dir, include_installed=include_installed):
             out_f = os.path.join(tmp_dir, rel)
             os.makedirs(os.path.dirname(out_f), exist_ok=True)
             shutil.copy2(abs_f, out_f)
         if os.path.exists(dest_dir):
-            shutil.rmtree(dest_dir)
-        os.replace(tmp_dir, dest_dir)
+            backup_dir = tempfile.mkdtemp(prefix=base + '.bak.', dir=parent)
+            os.rmdir(backup_dir)
+            os.replace(dest_dir, backup_dir)
+        try:
+            os.replace(tmp_dir, dest_dir)
+        except Exception:
+            if backup_dir and os.path.exists(backup_dir) and not os.path.exists(dest_dir):
+                os.replace(backup_dir, dest_dir)
+                backup_dir = None
+            raise
+        if backup_dir and os.path.exists(backup_dir):
+            shutil.rmtree(backup_dir, ignore_errors=True)
     finally:
         if os.path.exists(tmp_dir):
             shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -399,6 +435,20 @@ def install_skills_mode(repo_dir, skills_dir, dsh_home=None, ws=None, copy=False
                 else:
                     shutil.rmtree(stale_dst)
             pruned.append(stale_name)
+
+    known_roots = [repo_dir, source_root, prev_ledger.get('repo_root'), prev_ledger.get('copied_plugin_root')]
+    # Preflight unmanaged collision guard before mutating skills_dir.
+    for sk in skills:
+        mount_name = sk['name']
+        dst = os.path.join(skills_dir, mount_name)
+        if not (os.path.islink(dst) or os.path.exists(dst)):
+            continue
+        managed = mount_name in prev_managed
+        points_to_known = os.path.islink(dst) and _is_under_any(dst, known_roots)
+        if not managed and not points_to_known:
+            raise RuntimeError(
+                '目标技能路径已存在且不受 book-workflow 托管，拒绝覆盖：%s（请先手动移走或重命名）' % dst
+            )
 
     for sk in skills:
         mount_name = sk['name']
@@ -500,7 +550,11 @@ def register_skill_into_workflow(repo_dir, skill_dir, slug=None, copy_skill=Fals
             os.symlink(rel_target, m)
 
     dsh_sync = None
+    plugin_layer = None
     if sync_dsh and dsh_home:
+        if dsh_bin or profile:
+            profile_dir = detect_profile_dir(dsh_home, profile)
+            plugin_layer = check_plugin_registration(profile_dir)
         sdir = target_skills_dir(dsh_home, ws)
         # If DSH skills dir or ledger already exists (or explicit sync requested), sync immediately.
         if os.path.isdir(dsh_home) or ws:
@@ -517,6 +571,7 @@ def register_skill_into_workflow(repo_dir, skill_dir, slug=None, copy_skill=Fals
         'mounts': mounts,
         'dry_run': dry_run,
         'dsh_sync': dsh_sync,
+        'plugin_layer': plugin_layer,
     }
 
 
@@ -530,16 +585,20 @@ def uninstall_dsh(mode, dsh_bin, dsh_home, profile=None, ws=None, dry_run=False)
         if dry_run:
             removed['plugin'] = {'command': cmd, 'dry_run': True}
         else:
-            r = subprocess.run(cmd, capture_output=True, text=True, env=env)
+            r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=120)
             removed['plugin'] = {'command': cmd, 'returncode': r.returncode, 'output': (r.stdout + r.stderr).strip()}
     if mode in ('auto', 'skills'):
         sdir = target_skills_dir(dsh_home, ws)
         lpath = _ledger_path(dsh_home, ws=ws)
         ledger = _read_json_safe(lpath) or {}
-        managed = list(dict.fromkeys(list(BUILTIN_SKILLS) + list(ledger.get('managed_skills') or [])))
+        ledger_managed = set(ledger.get('managed_skills') or [])
+        managed = list(dict.fromkeys(list(BUILTIN_SKILLS) + list(ledger_managed)))
         for name in managed:
             dst = os.path.join(sdir, name)
             if os.path.islink(dst) or os.path.exists(dst):
+                # Never delete an unmanaged real directory on uninstall.
+                if not os.path.islink(dst) and name not in ledger_managed:
+                    continue
                 if not dry_run:
                     if os.path.islink(dst) or os.path.isfile(dst):
                         os.unlink(dst)
@@ -664,7 +723,7 @@ def main():
 
         if args.bootstrap_ws and not args.dry_run:
             boot_py = os.path.join(repo_dir, 'scripts', 'bootstrap.py')
-            r = subprocess.run([sys.executable, boot_py, os.path.abspath(args.bootstrap_ws)])
+            r = subprocess.run([sys.executable, boot_py, os.path.abspath(args.bootstrap_ws)], timeout=300)
             if r.returncode != 0:
                 raise RuntimeError('bootstrap.py 失败（rc=%d）' % r.returncode)
             result['bootstrapped_ws'] = os.path.abspath(args.bootstrap_ws)

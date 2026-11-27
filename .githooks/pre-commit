@@ -40,4 +40,7 @@ while IFS= read -r f; do
 done <<PATHS
 $(git diff --cached --name-status | awk '$1 !~ /^D/ {print $NF}')
 PATHS
+if [ "$fail" -eq 0 ] && [ -f scripts/arch_check.py ]; then
+  python3 scripts/arch_check.py || fail=1
+fi
 exit $fail

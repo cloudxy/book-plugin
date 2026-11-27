@@ -20,7 +20,7 @@ flowchart LR
 
 机械检查在本地执行；思想忠实、迁移推演与口吻需要原文语义复核和实际回答验证，不能由引文命中或字段齐全代替。没有程序的作品可以走思想与叙事路径；程序四闸经核实记不适用。
 
-本仓库既是工作区，也是插件开发现场。共同源为 [cloudxy/book-plugin](https://github.com/cloudxy/book-plugin)，五端共用仓内源文件，改完开新会话刷新。接入、许可证与维护纪律见 [AGENTS.md](AGENTS.md)。
+本仓库既是工作区，也是插件开发现场。共同源为 [cloudxy/book-plugin](https://github.com/cloudxy/book-plugin)，六端共用仓内源文件，改完开新会话刷新。接入、许可证与维护纪律见 [AGENTS.md](AGENTS.md)。
 
 0.6 CLI：`bridge/production.py init/run/status/sync/claim/collect/refit/release/prune-requests/fork/export-reading-notes/retry/policy/unblock`，以及 `evaluate/cycle/attach/repair/deliver/metrics/failures/record`；宿主命令通过私有 JSON argv 配置。`bridge/host_worker.py` 支持 `--adapter codex|claude|agy|custom`、`--binary`、`--model`、`--custom-cmd`；无命令执行器时由当前宿主通过 `claim --batch` / `collect --dir [--check]` / `refit`（`bridge/production_host_ops.py`）协助执行。确定性前置质量闸门由 `bridge/production_lint.py` 执行；L3 评测前静态覆盖预检由独立的 `bridge/eval_preflight.py` 提供（不修改正式引擎）。构建完成后仍待实测：评测开跑前经 `production_eval.py preflight` 静检，支持按用例并发与 quota 无损暂停续跑；失败按归因退回阅读或综合定向返修，通过后 `deliver` 才导出已测 Skill 及组合清单；`metrics` 与 `record` 分项记录产能和交付证据。默认阶段模块、体裁分块与用途资产见 `skills/book-workflow/references/production-modules-v2.json`（旧 `production-modules.json` 冻结保留以兼容 0.5.2 任务）。原 `l1_extract.py` / `export_portfolio.py` 保留为旧素材实验兼容，不是本次交付入口。
 

@@ -16,6 +16,54 @@ import time
 from book_skill_common import ContractError, digest, json_bytes
 
 VERSION = "0.6.0"
+PYTHON_KINDS = frozenset({"build", "audit", "ledger"})
+SYNTH_KINDS = frozenset({"synthesize", "synthesize-detail"})
+MODULE_SCHEMAS = frozenset({"stage-modules/1", "stage-modules/2"})
+INTERVENTIONS = frozenset({"policy", "retry", "unblock", "accept-gaps", "held-out-feedback"})
+
+
+class StaleLeaseError(ContractError):
+    """Raised when a collect attempt references an expired or superseded lease."""
+
+
+class WorkerCancelled(Exception):
+    """Raised when an in-flight worker is interrupted by an explicit cancellation signal."""
+
+
+def atomic_text(path, content: str):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=".pending-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, path)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+def dependency_order(tasks):
+    """Topological ordering of a task DAG; raises ContractError on missing or cyclic deps."""
+    visited, active, result = set(), set(), []
+
+    def visit(tid):
+        if tid in active or tid not in tasks:
+            raise ContractError("cyclic or missing task dependency")
+        if tid in visited:
+            return
+        active.add(tid)
+        for dep in tasks[tid]["deps"]:
+            visit(dep)
+        active.remove(tid)
+        visited.add(tid)
+        result.append(tid)
+
+    for tid in tasks:
+        visit(tid)
+    return result
 
 
 def atomic_json(path, value, compact: bool = False):
@@ -77,7 +125,11 @@ def file_hash(path):
 
 
 STRUCTURAL = re.compile(r"input_too_large|context[_ ]length|maximum context|too many (?:input )?tokens|request too large|exceeds? (?:the )?(?:maximum|input|context)", re.I)
-QUOTA = re.compile(r"usage limit|hit your usage|quota exceeded|out of quota|credit balance|insufficient_quota|billing hard limit|resets?\s+(?:at|in|on)\b", re.I)
+QUOTA = re.compile(
+    r"usage limit|hit your usage|quota exceeded|out of (?:usage|credits|quota)|credit balance(?: is too low)?"
+    r"|insufficient[_ ]quota|billing[_ ]hard[_ ]limit|resets?\s+(?:at|in|on)\b",
+    re.I,
+)
 TRANSIENT = re.compile(r"at capacity|rate.?limit|\b429\b|\b50[0234]\b|overloaded|temporar|timed out|timeout|connection|network|ECONNRESET|reset by peer|unavailable|lease expired", re.I)
 
 _DURATION_UNIT_SECONDS = {
@@ -251,9 +303,11 @@ def _terminate_process_group(process, grace: float = 1.0):
             pass
 
 
-def run_worker(command, payload, timeout, cwd, poll=15):
-    """Wall-clock deadline: a call stalled across machine sleep is stopped promptly after wake."""
+def run_worker(command, payload, timeout, cwd, poll=15, cancel_event=None):
+    """Wall-clock deadline: a call stalled across machine sleep or cancelled is stopped promptly."""
     started = time.time()
+    if cancel_event is not None and cancel_event.is_set():
+        raise WorkerCancelled("worker cancelled before start")
     process = subprocess.Popen(
         command,
         stdin=subprocess.PIPE,
@@ -266,18 +320,29 @@ def run_worker(command, payload, timeout, cwd, poll=15):
     finished = False
     try:
         while True:
+            if cancel_event is not None and cancel_event.is_set():
+                _terminate_process_group(process)
+                finished = True
+                raise WorkerCancelled("worker cancelled") from None
             remaining = started + timeout - time.time()
             if remaining <= 0:
                 _terminate_process_group(process)
                 finished = True
                 raise WorkerTimeout(f"worker timed out after {timeout} seconds (wall clock)") from None
+            step = min(poll, remaining)
+            if cancel_event is not None:
+                step = min(step, 0.25)
             try:
-                out, err = process.communicate(payload, timeout=max(0.05, min(poll, remaining)))
+                out, err = process.communicate(payload, timeout=max(0.05, step))
                 finished = True
                 return process.returncode, out, err, time.time() - started
             except subprocess.TimeoutExpired:
                 # 第一次 communicate 已写入并关闭 stdin；重试轮询不得再次发送输入。
                 payload = None
+                if cancel_event is not None and cancel_event.is_set():
+                    _terminate_process_group(process)
+                    finished = True
+                    raise WorkerCancelled("worker cancelled") from None
                 if time.time() >= started + timeout:
                     _terminate_process_group(process)
                     finished = True

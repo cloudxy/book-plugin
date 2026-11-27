@@ -17,14 +17,14 @@ import time
 
 from book_skill_common import ContractError, digest, read_json, slug, text, tree_hashes
 from distill_skill import verify
-from production import MODULES, read_state
+from production_common import MODULE_SCHEMAS, PYTHON_KINDS, atomic_json, locked, strings
 from production_eval import invoke, report
-from production_common import atomic_json, locked, strings
+import production_metrics as metrics
+from production_stages import MODULES_V2 as MODULES
+from production_store import read_state
 
 LEDGER = "workflow-experience/1"
 SCOPES = ("book", "genre", "global")
-MODULE_SCHEMAS = frozenset({"stage-modules/1", "stage-modules/2"})
-PYTHON_KINDS = frozenset({"build", "audit", "ledger"})
 
 
 def propose(base, feedback, command, out):
@@ -103,7 +103,6 @@ def _propose_module(modules, evidence, command, out, base):
 
 def pooled_failures(roots):
     """Problems recurring in two or more products are workflow candidates; others stay local."""
-    import production_metrics as metrics
     seen = defaultdict(lambda: {"products": set(), "count": 0, "genres": set()})
     for root in roots:
         report_ = metrics.failures(root)
@@ -149,7 +148,6 @@ def compare(baseline, candidate, baseline_eval, candidate_eval, split, out=None)
     scores_b = {x["id"]: x["scores"] for x in b["cases"]}
     nonregression = (a["status"] == b["status"] == "passed" and scores_a.keys() == scores_b.keys()
                      and all(scores_b[c][d] >= scores_a[c][d] for c in scores_a for d in scores_a[c]))
-    import production_metrics as metrics
     modules = lambda s: digest(read_json(s["prompts"])) if Path(s.get("prompts", "")).is_file() else None
     result = {"status": "observation-only", "split": split, "product": new["product"]["id"], "source_sha256": digest(old["sources"]),
               "baseline_modules_sha256": modules(old), "candidate_modules_sha256": modules(new),

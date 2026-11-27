@@ -154,57 +154,58 @@ def verify_portfolio(out):
 
 def export(ws, out, keys=None, replace=False):
     ws, out = Path(ws).resolve(), Path(out).absolute()
-    _, data = _registry(ws)
-    selected = keys or list(data["entries"])
-    if not selected or len(set(selected)) != len(selected) or not set(selected) <= set(data["entries"]):
-        raise ContractError("nonempty unique known portfolio keys required")
-    if out.is_symlink() or (out.exists() and not replace):
-        raise ContractError("target exists; --replace keeps a snapshot before switching")
-    for key in selected:
-        for field in ("package", "evaluation"):
-            path = Path(data["entries"][key][field]).resolve()
-            if out.resolve().is_relative_to(path) or path.is_relative_to(out.resolve()):
-                raise ContractError("export must be separate from packages and evaluations")
-    out.parent.mkdir(parents=True, exist_ok=True)
-    stage = Path(tempfile.mkdtemp(prefix=".portfolio-", dir=out.parent))
-    try:
-        records = []
+    with locked(ws / "books/portfolio"):
+        _, data = _registry(ws)
+        selected = keys or list(data["entries"])
+        if not selected or len(set(selected)) != len(selected) or not set(selected) <= set(data["entries"]):
+            raise ContractError("nonempty unique known portfolio keys required")
+        if out.is_symlink() or (out.exists() and not replace):
+            raise ContractError("target exists; --replace keeps a snapshot before switching")
         for key in selected:
-            item = data["entries"][key]
-            package = Path(item["package"])
-            accepted, manifest = report(item["evaluation"]), verify(package)
-            if accepted["status"] != "passed" or accepted["variant"] != "candidate" or accepted["build_id"] != manifest["build_id"] or accepted["package_sha256"] != digest(tree_hashes(package)):
-                raise ContractError("stale evaluation or changed registered package")
-            dest = stage / "skills" / key
-            shutil.copytree(package, dest)
-            model = read_json(dest / "references/capabilities.json")["model"]
-            receipt = stage / "verification" / f"{key}.json"
-            # No local paths, private questions, answers or evaluator identities in the handoff.
-            accepted = {k: v for k, v in accepted.items() if k not in {"generation_sessions"}}
-            atomic_json(receipt, accepted)
-            records.append({**describe(dest, manifest, model, accepted), "verification_sha256": file_hash(receipt)})
-        pending = [{"id": k, "object": v["object"], "title": v["title"], "status": "pending-build", "note": v["note"]}
-                   for k, v in sorted(data["planned"].items()) if k not in selected]
-        atomic_json(stage / "PORTFOLIO.json", {"schema_version": SCHEMA, "entries": records, "pending": pending,
-                                               "counts": {"usable_skills": len(records), "pending": len(pending)},
-                                               "note": "已测范围是事实记录；pending 条目没有可用包，不计入可用 Skill。"})
-        verify_portfolio(stage)
-        backup = None
-        if out.exists():
-            backup = out.parent / f".{out.name}-previous-{digest(tree_hashes(out))[:16]}"
-            if backup.exists():
-                backup = backup.with_name(backup.name + "-" + uuid.uuid4().hex[:8])
-            os.replace(out, backup)
+            for field in ("package", "evaluation"):
+                path = Path(data["entries"][key][field]).resolve()
+                if out.resolve().is_relative_to(path) or path.is_relative_to(out.resolve()):
+                    raise ContractError("export must be separate from packages and evaluations")
+        out.parent.mkdir(parents=True, exist_ok=True)
+        stage = Path(tempfile.mkdtemp(prefix=".portfolio-", dir=out.parent))
         try:
-            os.replace(stage, out)
-        except BaseException:
-            if backup:
-                os.replace(backup, out)
-            raise
-        return verify_portfolio(out)
-    finally:
-        if stage.exists():
-            shutil.rmtree(stage)
+            records = []
+            for key in selected:
+                item = data["entries"][key]
+                package = Path(item["package"])
+                accepted, manifest = report(item["evaluation"]), verify(package)
+                if accepted["status"] != "passed" or accepted["variant"] != "candidate" or accepted["build_id"] != manifest["build_id"] or accepted["package_sha256"] != digest(tree_hashes(package)):
+                    raise ContractError("stale evaluation or changed registered package")
+                dest = stage / "skills" / key
+                shutil.copytree(package, dest)
+                model = read_json(dest / "references/capabilities.json")["model"]
+                receipt = stage / "verification" / f"{key}.json"
+                # No local paths, private questions, answers or evaluator identities in the handoff.
+                accepted = {k: v for k, v in accepted.items() if k not in {"generation_sessions"}}
+                atomic_json(receipt, accepted)
+                records.append({**describe(dest, manifest, model, accepted), "verification_sha256": file_hash(receipt)})
+            pending = [{"id": k, "object": v["object"], "title": v["title"], "status": "pending-build", "note": v["note"]}
+                       for k, v in sorted(data["planned"].items()) if k not in selected]
+            atomic_json(stage / "PORTFOLIO.json", {"schema_version": SCHEMA, "entries": records, "pending": pending,
+                                                   "counts": {"usable_skills": len(records), "pending": len(pending)},
+                                                   "note": "已测范围是事实记录；pending 条目没有可用包，不计入可用 Skill。"})
+            verify_portfolio(stage)
+            backup = None
+            if out.exists():
+                backup = out.parent / f".{out.name}-previous-{digest(tree_hashes(out))[:16]}"
+                if backup.exists():
+                    backup = backup.with_name(backup.name + "-" + uuid.uuid4().hex[:8])
+                os.replace(out, backup)
+            try:
+                os.replace(stage, out)
+            except BaseException:
+                if backup:
+                    os.replace(backup, out)
+                raise
+            return verify_portfolio(out)
+        finally:
+            if stage.exists():
+                shutil.rmtree(stage)
 
 
 def main():

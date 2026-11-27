@@ -1,10 +1,12 @@
 """Version 2 author reconstruction contracts; semantic claims need human review."""
 from pathlib import Path
 
-from book_skill_common import ContractError, SCHEMA, digest, read_yaml, text
+from book_skill_common import ContractError, SCHEMA, author_profile, digest, qnorm, read_yaml, text
 
 AUTHOR_KINDS = ("habits", "paths")
 VOICE_LEVELS = {"author", "narrator", "character", "quoted", "editor", "translator", "mixed"}
+
+__all__ = ["AUTHOR_KINDS", "VOICE_LEVELS", "author_profile", "episodes_from", "node_contracts", "persona_contracts", "refs"]
 
 
 def refs(value, known, label, required=True):
@@ -39,7 +41,6 @@ def episodes_from(book, snapshot, src, anchors):
         text(voice.get("speaker"), f"{eid}.voice.speaker")
         for aid in refs(episode.get("anchors"), anchors, f"{eid}.anchors", False):
             anchor = anchors[aid]
-            from book_skill_common import qnorm
             if not start <= anchor["start"] < anchor["start"] + len(qnorm(anchor["quote"])) <= end:
                 raise ContractError(f"{eid}: anchor {aid} outside episode")
         episodes[eid] = episode
@@ -101,21 +102,3 @@ def persona_contracts(model, nodes, kinds, episodes, styles, examples, closure):
         if kinds[nid] == "paths":
             inventory.update({sid: "expression" for sid in nodes[nid]["expression"]})
     return inventory
-
-
-def author_profile(model):
-    """Generated view, never a second editable source of author instructions."""
-    author = model["author"]
-    lines = ["# 作者画像（生成视图）", "", author["portrait"], "",
-             "重建范围：" + author["scope"], "", "声音层次：" + author["voice_policy"], "",
-             "局限：" + author["limits"], "", "## 习惯与条件", ""]
-    for habit in model["habits"]:
-        lines += [f"### {habit['id']}", "", habit["statement"], "",
-                  "触发：" + habit["trigger"], "", "动作与作用：" + habit["move"] + "；" + habit["effect"], "",
-                  "条件：" + habit["conditions"], "", "其他解释：" + habit["alternatives"], "",
-                  "反证与修正：" + habit["counterevidence"] + "；" + habit["revise_when"], ""]
-    lines += ["## 任务与路径选择", ""]
-    for path in model["paths"]:
-        lines += [f"### {path['id']}", "", path["task"], "", path["selection"], "", path["composition"], "",
-                  "修正：" + path["revise_when"], ""]
-    return "\n".join(lines) + "\n"

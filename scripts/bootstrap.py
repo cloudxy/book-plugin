@@ -2,7 +2,7 @@
 """bootstrap.py —— book-workflow 插件的按工作区自举（每个工作区跑一次）
 
 做三件事（全部幂等，重复跑安全）：
-  1. 找 Python ≥3.10 并在 <ws>/.venv 建虚拟环境，装核心依赖 PyYAML + PyMuPDF
+  1. 找 Python ≥3.10 并在 <ws>/.venv 建虚拟环境，装受版本区间锁定的核心依赖 PyYAML + PyMuPDF
   2. 检测用户按需自助下载的可选第三方项目（vendor/README.md）：
      - 若本地已装 vendor/html-css-to-image wheel，则自动装入 .venv（无则跳过）
      - 若本地已装 vendor/dsh-distillation-director，则初始化 <ws>/tools/ 与 <ws>/.dsh/（无则跳过）
@@ -19,7 +19,9 @@ import subprocess
 import sys
 
 MIN_MAJOR, MIN_MINOR = 3, 10
-REQUIRED = [('yaml', 'PyYAML'), ('fitz', 'PyMuPDF')]
+REQUIRED = [('yaml', 'PyYAML>=6.0,<7'), ('fitz', 'PyMuPDF>=1.24,<2')]
+PROBE_TIMEOUT = 30
+INSTALL_TIMEOUT = 300
 # 可选第三方客户端版本（仅当用户自行下载了 vendor/html-css-to-image 时检查/安装）
 HCI_VERSION = '0.4.0'
 HCI_WHEEL = 'html_css_to_image-%s-py3-none-any.whl' % HCI_VERSION
@@ -28,7 +30,10 @@ HCI_WHEEL = 'html_css_to_image-%s-py3-none-any.whl' % HCI_VERSION
 def hci_matches(vpy):
     code = ('import sys, html_css_to_image as hci; '
             'sys.exit(getattr(hci, "__version__", None) != %r)' % HCI_VERSION)
-    return subprocess.run([vpy, '-c', code], capture_output=True).returncode == 0
+    try:
+        return subprocess.run([vpy, '-c', code], capture_output=True, timeout=PROBE_TIMEOUT).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def candidate_pythons():
@@ -36,22 +41,23 @@ def candidate_pythons():
     env = (os.environ.get('BW_PYTHON') or '').strip()
     if env:
         out.append(env)
-    out.append('/opt/homebrew/bin/python3')
-    for minor in range(14, 9, -1):
-        out.append('/opt/homebrew/bin/python3.%d' % minor)
+    # Prefer PATH interpreters first for cross-platform portability; fall back to Homebrew paths on macOS.
     for minor in range(14, 9, -1):
         out.append('python3.%d' % minor)
     out.append('python3')
+    out.append('/opt/homebrew/bin/python3')
+    for minor in range(14, 9, -1):
+        out.append('/opt/homebrew/bin/python3.%d' % minor)
     return out
 
 
 def version_of(cmd):
     try:
         r = subprocess.run([cmd, '-c', 'import sys;print("%d.%d"%sys.version_info[:2])'],
-                           capture_output=True, text=True, timeout=30)
+                           capture_output=True, text=True, timeout=PROBE_TIMEOUT)
         if r.returncode == 0:
             return tuple(int(x) for x in r.stdout.strip().split('.'))
-    except Exception:
+    except (OSError, subprocess.SubprocessError, ValueError):
         pass
     return None
 
@@ -76,33 +82,32 @@ def main():
     here = os.path.dirname(os.path.abspath(__file__))
     plugin = os.path.dirname(here)
 
-    # 1) 核心 venv + 必需依赖（PyYAML / PyMuPDF）
     vpy = os.path.join(ws, '.venv', 'bin', 'python')
     py, v = find_python()
     if not py:
-        print('🔴 未找到 Python ≥%d.%d —— 请装 Homebrew python 或设 BW_PYTHON 指向解释器'
+        print('🔴 未找到 Python ≥%d.%d —— 请安装 Python ≥3.10 或设 BW_PYTHON 指向解释器'
               % (MIN_MAJOR, MIN_MINOR))
         return 2
     if not os.path.isfile(vpy):
         print('▶ 用 %s（%d.%d）建 .venv …' % (py, v[0], v[1]))
-        r = subprocess.run([py, '-m', 'venv', os.path.join(ws, '.venv')])
+        r = subprocess.run([py, '-m', 'venv', os.path.join(ws, '.venv')], timeout=INSTALL_TIMEOUT)
         if r.returncode != 0:
             print('🔴 venv 创建失败（rc=%d）' % r.returncode)
             return 2
     miss = []
     for mod, pkg in REQUIRED:
-        r = subprocess.run([vpy, '-c', 'import %s' % mod], capture_output=True)
+        r = subprocess.run([vpy, '-c', 'import %s' % mod], capture_output=True, timeout=PROBE_TIMEOUT)
         if r.returncode != 0:
             miss.append(pkg)
     if miss:
         print('▶ 安装核心依赖：%s …' % '、'.join(miss))
         r = subprocess.run([os.path.join(ws, '.venv', 'bin', 'pip'), 'install',
-                            '--quiet', '--disable-pip-version-check'] + miss)
+                            '--quiet', '--disable-pip-version-check'] + miss,
+                           timeout=INSTALL_TIMEOUT)
         if r.returncode != 0:
             print('🔴 依赖安装失败：%s' % '、'.join(miss))
             return 2
 
-    # 2) 可选第三方：html-css-to-image（仅在用户已自行下载本地 wheel 时安装）
     hci_status = '未安装（可选，按需见 vendor/README.md）'
     if hci_matches(vpy):
         hci_status = '已安装 %s（可选）' % HCI_VERSION
@@ -111,20 +116,20 @@ def main():
         if os.path.isfile(wheel):
             print('▶ 安装本地可选 html-css-to-image %s …' % HCI_VERSION)
             r = subprocess.run([os.path.join(ws, '.venv', 'bin', 'pip'), 'install',
-                                '--quiet', '--disable-pip-version-check', wheel])
+                                '--quiet', '--disable-pip-version-check', wheel],
+                               timeout=INSTALL_TIMEOUT)
             if r.returncode != 0 or not hci_matches(vpy):
                 print('▲ 可选 html-css-to-image 安装失败（不影响主蒸馏产线）')
             else:
                 hci_status = '已安装 %s（可选）' % HCI_VERSION
 
-    # 3) 可选第三方：dsh-distillation-director 程序三闸（仅在用户已自行下载到 vendor/ 时装入）
     cfg = os.path.join(ws, '.dsh', 'gate-kit', 'workspace.json')
     dsh_vendor = os.path.join(plugin, 'vendor', 'dsh-distillation-director')
     init_ws_script = os.path.join(dsh_vendor, 'scripts', 'gates', 'init_workspace.py')
     if not (os.path.isfile(cfg) and os.path.isdir(os.path.join(ws, 'tools'))):
         if os.path.isfile(init_ws_script):
             print('▶ 检测到本地已下载 dsh-distillation-director，装入程序三闸套装 …')
-            r = subprocess.run([vpy, init_ws_script, ws, '--plugin', dsh_vendor])
+            r = subprocess.run([vpy, init_ws_script, ws, '--plugin', dsh_vendor], timeout=INSTALL_TIMEOUT)
             if r.returncode != 0:
                 print('🔴 init_workspace 失败（rc=%d）' % r.returncode)
                 return 2
@@ -138,7 +143,6 @@ def main():
     cangjie_ok = os.path.isfile(os.path.join(plugin, 'vendor', 'cangjie-skill', 'scripts', 'cangjie.py'))
     svg_ok = os.path.isfile(os.path.join(plugin, 'vendor', 'svg-diagram', 'tools', 'svg-lint', 'bin', 'svg-lint.mjs'))
 
-    # 4) 摘要
     node = shutil.which('node')
     print('✔ 工作区就绪：%s' % ws)
     print('   venv python：%s（PyYAML/PyMuPDF 齐）' % vpy)

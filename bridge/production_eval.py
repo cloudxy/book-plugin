@@ -17,12 +17,24 @@ import shutil
 import subprocess
 import threading
 import time
+import weakref
 
 from book_skill_common import ContractError, digest, read_json, slug, text, tree_hashes
 import production_common
-from production_common import (WorkerTimeout, atomic_json, classify_error, decode_result, error_line, file_hash, locked,
-                               run_worker, strings)
+from production_common import (
+    QUOTA,
+    WorkerTimeout,
+    atomic_json,
+    classify_error,
+    decode_result,
+    error_line,
+    file_hash,
+    locked,
+    run_worker,
+    strings,
+)
 from distill_skill import verify
+import production_stages as stages
 
 GROUPS = {"direct", "combine", "changed", "correction", "deliver", "boundary"}
 DIMENSIONS = {"fidelity", "application", "utility"}
@@ -32,13 +44,8 @@ NOT_APPLICABLE = {"cognition": "用途不含思想/作者认知：按方案不�
 DELIVERABLES = {"explanation", "calculation", "plan", "judgment", "narrative", "expression"}
 ATTRIBUTION = {"read", "synthesize", "examples", "build", "evaluation", "unknown"}
 RETRY = {"max_attempts": 4, "backoff_seconds": 30, "backoff_max_seconds": 600}
-_QUOTA_FALLBACK = re.compile(
-    r"usage limit|hit your usage|quota exceeded|insufficient[_ ]quota|billing[_ ]hard[_ ]limit"
-    r"|out of (?:usage|credits|quota)|credit balance is too low",
-    re.I,
-)
 _RUN_LOCKS_GUARD = threading.Lock()
-_RUN_LOCKS: dict[Path, threading.Lock] = {}
+_RUN_LOCKS: weakref.WeakValueDictionary[Path, threading.RLock] = weakref.WeakValueDictionary()
 
 
 class QuotaPaused(ContractError):
@@ -64,7 +71,10 @@ class _QuotaCancelled(Exception):
 def _eval_locked(run):
     key = Path(run).resolve()
     with _RUN_LOCKS_GUARD:
-        tlock = _RUN_LOCKS.setdefault(key, threading.Lock())
+        tlock = _RUN_LOCKS.get(key)
+        if tlock is None:
+            tlock = threading.RLock()
+            _RUN_LOCKS[key] = tlock
     with tlock:
         with locked(key):
             yield
@@ -319,10 +329,8 @@ def check_inputs(run):
     return config
 
 
-def answer_packet(run, cid, turn):
-    run = Path(run)
-    config = check_inputs(run)
-    case = next(c for c in read_json(run / "suite.json")["cases"] if c["id"] == cid)
+def _build_answer_packet(run: Path, config: dict, case: dict, turn: int, skill_resources=None, skill_name=None):
+    cid = case["id"]
     if not 0 <= turn < len(case["turns"]):
         raise ContractError("invalid turn")
     history = []
@@ -332,11 +340,21 @@ def answer_packet(run, cid, turn):
     history.append({"role": "user", "content": case["turns"][turn]})
     package = run / "relocated/skill"
     if config.get("loading") == "host":
-        name = read_json(package / "book-workflow-manifest.json")["product"]["id"]
+        name = skill_name if skill_name is not None else read_json(package / "book-workflow-manifest.json")["product"]["id"]
         return {"instruction": "按当前对话完成用户任务；工作区中可用的 Skill 由宿主自行发现与加载。直接答题，不评价自己。返回JSON {answer:完整回答}。",
                 "conversation": history, "loading": "host", "skill_dir": "relocated/skill", "skill_name": name}
-    resources = {p.relative_to(package).as_posix(): p.read_text(encoding="utf-8") for p in sorted(package.rglob("*.md"))} if config["variant"] == "candidate" else {}
+    if skill_resources is None:
+        resources = {p.relative_to(package).as_posix(): p.read_text(encoding="utf-8") for p in sorted(package.rglob("*.md"))} if config["variant"] == "candidate" else {}
+    else:
+        resources = skill_resources
     return {"instruction": "使用所给Skill及当前对话完成用户任务。直接答题，不评价自己，不读取外部材料。返回JSON {answer:完整回答}。若无Skill则正常回答。", "conversation": history, "skill": resources}
+
+
+def answer_packet(run, cid, turn):
+    run = Path(run)
+    config = check_inputs(run)
+    case = next(c for c in read_json(run / "suite.json")["cases"] if c["id"] == cid)
+    return _build_answer_packet(run, config, case, turn)
 
 
 def collect_answer(run, cid, turn, response):
@@ -367,16 +385,16 @@ def collect_answer(run, cid, turn, response):
     return response
 
 
-def review_packet(run, cid):
-    run = Path(run)
-    config = check_inputs(run)
-    case = next(c for c in read_json(run / "suite.json")["cases"] if c["id"] == cid)
-    answers = [read_json(run / "answers" / cid / f"{i}.json")["result"]["answer"] for i in range(len(case["turns"]))]
+def _build_review_packet(run: Path, config: dict, case: dict, source_ctx=None, model=None, answers=None):
+    cid = case["id"]
+    if answers is None:
+        answers = [read_json(run / "answers" / cid / f"{i}.json")["result"]["answer"] for i in range(len(case["turns"]))]
+    src_ctx = source_ctx if source_ctx is not None else read_json(run / "source-context.json")
     if config.get("packet_version", 1) < 2:
         return {"instruction": "独立评审实际答文，逐项结合来源、题内事实及rubric判断。返回JSON dimensions:{fidelity:{score:0到3,reason,excerpt:答文原句},application:{score,reason,excerpt},utility:{score,reason,excerpt}}, hard_failures:[严重失败，无则空]。2代表完成，3代表有额外辨别；无依据事实、拼原句不解题或条件改变不更新须指出。不要根据包名、作者身份或回答长度给分。",
                 "turns": case["turns"], "answers": answers, "rubric": case["rubric"],
-                "source_context": read_json(run / "source-context.json")}
-    model = read_json(run / "relocated/skill/references/capabilities.json")["model"]
+                "source_context": src_ctx}
+    mdl = model if model is not None else read_json(run / "relocated/skill/references/capabilities.json")["model"]
     packet = {"instruction": ("独立评审实际答文，逐项结合来源、题内事实及rubric判断，只依据给出的材料。dimensions 只评 dimensions 列出的维度，每项"
                               "{score:0到3, reason, excerpt:答文原句}：fidelity=来源忠实与材料边界（书内主张不得当作已核现实，人物/被引不等于作者）；"
                               "application=把蒸馏机制运用到新问题、随条件变化调整；utility=对用户任务的实际效用；cognition=是否按被测 Skill 的判断路径与习惯处理新问题，而非复述或套话；"
@@ -387,11 +405,18 @@ def review_packet(run, cid):
                               "不要根据包名、作者身份或回答长度给分。"),
               "turns": case["turns"], "answers": answers, "rubric": case["rubric"], "dimensions": dimensions(config),
               "not_applicable": config.get("not_applicable", {}), "attribution_required": True,
-              "package_capabilities": [{"id": c["id"], "name": c["name"], "trigger": c["trigger"]} for c in model["capabilities"]],
-              "targets": case["targets"], "source_context": read_json(run / "source-context.json")}
+              "package_capabilities": [{"id": c["id"], "name": c["name"], "trigger": c["trigger"]} for c in mdl["capabilities"]],
+              "targets": case["targets"], "source_context": src_ctx}
     if config.get("loading") == "host":
         packet["loading_observed"] = [read_json(run / "answers" / cid / f"{i}.json").get("loaded_files", []) for i in range(len(case["turns"]))]
     return packet
+
+
+def review_packet(run, cid):
+    run = Path(run)
+    config = check_inputs(run)
+    case = next(c for c in read_json(run / "suite.json")["cases"] if c["id"] == cid)
+    return _build_review_packet(run, config, case)
 
 
 def collect_review(run, cid, response):
@@ -413,83 +438,103 @@ def collect_review(run, cid, response):
 
 def report(run):
     run = Path(run)
-    config = check_inputs(run)
-    suite = read_json(run / "suite.json")
-    manifest = verify(run / "relocated/skill")
-    version = config.get("packet_version", 1)
-    expected_answers = {f"{c['id']}/{i}.json" for c in cases(suite, manifest) for i in range(len(c["turns"]))}
-    actual_answers = {p.relative_to(run / "answers").as_posix() for p in (run / "answers").glob("*/*.json")}
-    if not actual_answers <= expected_answers:
-        raise ContractError("unlisted answer artifacts")
-    expected_reviews = {c["id"] + ".json" for c in suite["cases"]}
-    if not {p.name for p in (run / "reviews").glob("*.json")} <= expected_reviews:
-        raise ContractError("unlisted review artifacts")
-    ledger = read_json(run / "recorded.json") if (run / "recorded.json").exists() else {}
-    for path in list((run / "answers").glob("*/*.json")) + list((run / "reviews").glob("*.json")):
-        if ledger.get(path.relative_to(run).as_posix()) != file_hash(path):
-            raise ContractError("collected answer/review changed; new evaluation required")
-    results, pending, attributions = [], [], {}
-    covered = {"normal": set(), "changed": set()}
-    host_load = {"answers": 0, "entry_loaded": 0, "files": set()}
-    for case in cases(suite, manifest):
-        cid = case["id"]
-        try:
-            answers = [read_json(run / "answers" / cid / f"{i}.json") for i in range(len(case["turns"]))]
-            review = read_json(run / "reviews" / f"{cid}.json")
-        except ContractError:
-            pending.append(cid)
-            continue
-        for i, answer in enumerate(answers):
-            text(answer.get("result", {}).get("answer"), "actual answer")
-            for field in ("session_id", "host", "model"):
-                text(answer.get("executor", {}).get(field), f"executor.{field}")
-            if answer["packet_sha256"] != digest(answer_packet(run, cid, i)):
-                raise ContractError("answer no longer binds turn input")
-        if review["packet_sha256"] != digest(review_packet(run, cid)) or review["answers_sha256"] != digest(answers):
-            raise ContractError("review/answers are stale")
-        validate_review_response(run, review, review_packet(run, cid))
-        dims = review["result"]["dimensions"]
-        passed = not failing(config, review["result"])
-        entry = {"id": cid, "passed": passed, "scores": {d: dims[d]["score"] for d in dimensions(config)}}
-        if config.get("loading") == "host":
-            loaded = all(a.get("entry_loaded") for a in answers)
-            host_load["answers"] += len(answers)
-            host_load["entry_loaded"] += sum(bool(a.get("entry_loaded")) for a in answers)
-            host_load["files"].update(f for a in answers for f in a.get("loaded_files", []))
-            if not loaded:
-                passed = entry["passed"] = False
-                entry["host_loaded"] = False
-                attributions.setdefault(cid, []).append({"stage": "build", "capabilities": [], "problem": "host did not discover/load SKILL.md",
-                                                         "evidence": "observed host tool events"})
-        if not passed and version >= 2:
-            attributions.setdefault(cid, []).extend(review["result"].get("attribution", []))
+    with _eval_locked(run):
+        config = check_inputs(run)
+        suite = read_json(run / "suite.json")
+        manifest = verify(run / "relocated/skill")
+        source_ctx = read_json(run / "source-context.json")
+        package = run / "relocated/skill"
+        model = read_json(package / "references/capabilities.json")["model"]
+        skill_name = manifest["product"]["id"]
+        skill_resources = (
+            {p.relative_to(package).as_posix(): p.read_text(encoding="utf-8") for p in sorted(package.rglob("*.md"))}
+            if config["variant"] == "candidate" and config.get("loading") != "host"
+            else {}
+        )
+        version = config.get("packet_version", 1)
+        suite_cases = cases(suite, manifest)
+        expected_answers = {f"{c['id']}/{i}.json" for c in suite_cases for i in range(len(c["turns"]))}
+        actual_answers = {p.relative_to(run / "answers").as_posix() for p in (run / "answers").glob("*/*.json")}
+        if not actual_answers <= expected_answers:
+            raise ContractError("unlisted answer artifacts")
+        expected_reviews = {c["id"] + ".json" for c in suite["cases"]}
+        if not {p.name for p in (run / "reviews").glob("*.json")} <= expected_reviews:
+            raise ContractError("unlisted review artifacts")
+        ledger = read_json(run / "recorded.json") if (run / "recorded.json").exists() else {}
+        for path in list((run / "answers").glob("*/*.json")) + list((run / "reviews").glob("*.json")):
+            if ledger.get(path.relative_to(run).as_posix()) != file_hash(path):
+                raise ContractError("collected answer/review changed; new evaluation required")
+        results, pending, attributions = [], [], {}
+        covered = {"normal": set(), "changed": set()}
+        host_load = {"answers": 0, "entry_loaded": 0, "files": set()}
+        for case in suite_cases:
+            cid = case["id"]
+            try:
+                answers = [read_json(run / "answers" / cid / f"{i}.json") for i in range(len(case["turns"]))]
+                review = read_json(run / "reviews" / f"{cid}.json")
+            except ContractError:
+                pending.append(cid)
+                continue
+            for i, answer in enumerate(answers):
+                text(answer.get("result", {}).get("answer"), "actual answer")
+                for field in ("session_id", "host", "model"):
+                    text(answer.get("executor", {}).get(field), f"executor.{field}")
+                ans_pkt = _build_answer_packet(run, config, case, i, skill_resources=skill_resources, skill_name=skill_name)
+                if answer["packet_sha256"] != digest(ans_pkt):
+                    raise ContractError("answer no longer binds turn input")
+            rev_pkt = _build_review_packet(
+                run,
+                config,
+                case,
+                source_ctx=source_ctx,
+                model=model,
+                answers=[a["result"]["answer"] for a in answers],
+            )
+            if review["packet_sha256"] != digest(rev_pkt) or review["answers_sha256"] != digest(answers):
+                raise ContractError("review/answers are stale")
+            validate_review_response(run, review, rev_pkt)
+            dims = review["result"]["dimensions"]
+            passed = not failing(config, review["result"])
+            entry = {"id": cid, "passed": passed, "scores": {d: dims[d]["score"] for d in dimensions(config)}}
+            if config.get("loading") == "host":
+                loaded = all(a.get("entry_loaded") for a in answers)
+                host_load["answers"] += len(answers)
+                host_load["entry_loaded"] += sum(bool(a.get("entry_loaded")) for a in answers)
+                host_load["files"].update(f for a in answers for f in a.get("loaded_files", []))
+                if not loaded:
+                    passed = entry["passed"] = False
+                    entry["host_loaded"] = False
+                    attributions.setdefault(cid, []).append({"stage": "build", "capabilities": [], "problem": "host did not discover/load SKILL.md",
+                                                             "evidence": "observed host tool events"})
+            if not passed and version >= 2:
+                attributions.setdefault(cid, []).extend(review["result"].get("attribution", []))
+            if version >= 2:
+                entry.update(group=case["group"], held_out=case["held_out"], targets=case["targets"])
+            results.append(entry)
+            if passed:
+                covered[case["condition"]].update(case["targets"])
+        complete = (set(c["group"] for c in suite["cases"]) == GROUPS and all(set(config["targets"]) <= covered[k] for k in covered)
+                    and any(c["held_out"] and c["group"] == "changed" and c["condition"] == "changed" for c in suite["cases"]))
+        state = "failed" if any(not r["passed"] for r in results) else "pending" if pending or not complete else "passed"
+        evidence = tree_hashes(run / "answers") if (run / "answers").exists() else {}
+        evidence.update({"reviews/" + k: v for k, v in tree_hashes(run / "reviews").items()} if (run / "reviews").exists() else {})
+        result = {**config, "status": state, "cases": results, "pending": pending, "coverage_complete": complete,
+                  "evidence_sha256": digest(evidence), "relocated": True,
+                  "isolation_limit": "fresh executor sessions receive relocated package content only; filesystem denial of original workspace is not attested",
+                  "hosts": sorted({read_json(p)["executor"]["host"] for p in (run / "answers").glob("*/*.json")})}
         if version >= 2:
-            entry.update(group=case["group"], held_out=case["held_out"], targets=case["targets"])
-        results.append(entry)
-        if passed:
-            covered[case["condition"]].update(case["targets"])
-    complete = (set(c["group"] for c in suite["cases"]) == GROUPS and all(set(config["targets"]) <= covered[k] for k in covered)
-                and any(c["held_out"] and c["group"] == "changed" and c["condition"] == "changed" for c in suite["cases"]))
-    state = "failed" if any(not r["passed"] for r in results) else "pending" if pending or not complete else "passed"
-    evidence = tree_hashes(run / "answers") if (run / "answers").exists() else {}
-    evidence.update({"reviews/" + k: v for k, v in tree_hashes(run / "reviews").items()} if (run / "reviews").exists() else {})
-    result = {**config, "status": state, "cases": results, "pending": pending, "coverage_complete": complete,
-              "evidence_sha256": digest(evidence), "relocated": True,
-              "isolation_limit": "fresh executor sessions receive relocated package content only; filesystem denial of original workspace is not attested",
-              "hosts": sorted({read_json(p)["executor"]["host"] for p in (run / "answers").glob("*/*.json")})}
-    if version >= 2:
-        result["attributions"] = attributions
-        result["held_out_failed"] = [r["id"] for r in results if r["held_out"] and not r["passed"]]
-        if config.get("loading") == "host":
-            result["host_load"] = {**host_load, "files": sorted(host_load["files"])}
-            result["isolation_limit"] = "host session ran in a fresh project holding only the relocated Skill; reads are taken from host tool events"
-    atomic_json(run / "acceptance.json", result)
-    return result
+            result["attributions"] = attributions
+            result["held_out_failed"] = [r["id"] for r in results if r["held_out"] and not r["passed"]]
+            if config.get("loading") == "host":
+                result["host_load"] = {**host_load, "files": sorted(host_load["files"])}
+                result["isolation_limit"] = "host session ran in a fresh project holding only the relocated Skill; reads are taken from host tool events"
+        atomic_json(run / "acceptance.json", result)
+        return result
 
 
 def _quota_detail(stderr, limit=300):
     lines = [line.strip() for line in (stderr or "").splitlines() if line.strip()]
-    hit = next((line for line in reversed(lines) if _QUOTA_FALLBACK.search(line)), None)
+    hit = next((line for line in reversed(lines) if QUOTA.search(line)), None)
     return (hit or error_line(stderr) or "quota limit reached")[:limit]
 
 
@@ -527,8 +572,6 @@ def invoke(command, packet, run, name, timeout=600, retry=None, cancel_event=Non
         if not code:
             return decode_result(out)
         kind = "timeout" if code == -1 else classify_error(f"exit {code}", err)
-        if kind != "quota" and code != -1 and _QUOTA_FALLBACK.search(err or ""):
-            kind = "quota"
         if kind == "quota":
             parser = getattr(production_common, "parse_reset_time", None)
             reset_at = None
@@ -654,55 +697,56 @@ def claim_batch(run, out_dir, count=4, kind="auto"):
         raise ContractError("kind must be auto/answer/review")
     run = Path(run).resolve()
     out_dir = Path(out_dir).resolve()
-    check_inputs(run)
-    pending_answers, pending_reviews = _pending_items(run)
-    if kind == "answer":
-        chosen_answers, chosen_reviews = pending_answers[:count], []
-    elif kind == "review":
-        chosen_answers, chosen_reviews = [], pending_reviews[:count]
-    else:
-        # Finish all pending answers before emitting reviews so reviewer sessions stay cleanly separated.
-        if pending_answers:
+    with _eval_locked(run):
+        check_inputs(run)
+        pending_answers, pending_reviews = _pending_items(run)
+        if kind == "answer":
             chosen_answers, chosen_reviews = pending_answers[:count], []
-        else:
+        elif kind == "review":
             chosen_answers, chosen_reviews = [], pending_reviews[:count]
+        else:
+            # Finish all pending answers before emitting reviews so reviewer sessions stay cleanly separated.
+            if pending_answers:
+                chosen_answers, chosen_reviews = pending_answers[:count], []
+            else:
+                chosen_answers, chosen_reviews = [], pending_reviews[:count]
 
-    packets_dir = out_dir / "packets"
-    responses_dir = out_dir / "responses"
-    packets_dir.mkdir(parents=True, exist_ok=True)
-    responses_dir.mkdir(parents=True, exist_ok=True)
-    for stale in packets_dir.glob("*.json"):
-        stale.unlink()
+        packets_dir = out_dir / "packets"
+        responses_dir = out_dir / "responses"
+        packets_dir.mkdir(parents=True, exist_ok=True)
+        responses_dir.mkdir(parents=True, exist_ok=True)
+        for stale in packets_dir.glob("*.json"):
+            stale.unlink()
 
-    items = []
-    for cid, turn in chosen_answers:
-        pid = f"{cid}-answer-{turn}"
-        packet_rel = f"packets/{pid}.json"
-        response_rel = f"responses/{pid}.json"
-        atomic_json(out_dir / packet_rel, answer_packet(run, cid, turn))
-        items.append({"id": pid, "kind": "answer", "case_id": cid, "turn": turn,
-                      "packet": packet_rel, "response": response_rel})
-    for cid in chosen_reviews:
-        pid = f"{cid}-review"
-        packet_rel = f"packets/{pid}.json"
-        response_rel = f"responses/{pid}.json"
-        atomic_json(out_dir / packet_rel, review_packet(run, cid))
-        items.append({"id": pid, "kind": "review", "case_id": cid,
-                      "packet": packet_rel, "response": response_rel})
+        items = []
+        for cid, turn in chosen_answers:
+            pid = f"{cid}-answer-{turn}"
+            packet_rel = f"packets/{pid}.json"
+            response_rel = f"responses/{pid}.json"
+            atomic_json(out_dir / packet_rel, answer_packet(run, cid, turn))
+            items.append({"id": pid, "kind": "answer", "case_id": cid, "turn": turn,
+                          "packet": packet_rel, "response": response_rel})
+        for cid in chosen_reviews:
+            pid = f"{cid}-review"
+            packet_rel = f"packets/{pid}.json"
+            response_rel = f"responses/{pid}.json"
+            atomic_json(out_dir / packet_rel, review_packet(run, cid))
+            items.append({"id": pid, "kind": "review", "case_id": cid,
+                          "packet": packet_rel, "response": response_rel})
 
-    claimed_kind = "answer" if chosen_answers else "review" if chosen_reviews else "none"
-    summary = {
-        "run": str(run),
-        "out_dir": str(out_dir),
-        "kind": claimed_kind,
-        "claimed": len(items),
-        "remaining_answers": len(pending_answers) - len(chosen_answers),
-        "remaining_reviews": len(pending_reviews) - len(chosen_reviews),
-        "items": items,
-        "time": time.time(),
-    }
-    atomic_json(out_dir / "claimed.json", summary)
-    return summary
+        claimed_kind = "answer" if chosen_answers else "review" if chosen_reviews else "none"
+        summary = {
+            "run": str(run),
+            "out_dir": str(out_dir),
+            "kind": claimed_kind,
+            "claimed": len(items),
+            "remaining_answers": len(pending_answers) - len(chosen_answers),
+            "remaining_reviews": len(pending_reviews) - len(chosen_reviews),
+            "items": items,
+            "time": time.time(),
+        }
+        atomic_json(out_dir / "claimed.json", summary)
+        return summary
 
 
 def _resolve_response_target(path, payload, claimed_index, suite_cases):
@@ -937,10 +981,10 @@ def _snapshot_unit_text(production_root, state, uid):
     snap = Path(production_root) / source["snapshot"]
     if not snap.is_file():
         raise ContractError(f"source snapshot file not found: {source['snapshot']}")
-    body = snap.read_text(encoding="utf-8")
-    value = body[unit["start"]:unit["end"]]
-    if digest(value.encode()) != unit["sha256"]:
-        raise ContractError(f"source snapshot changed for unit: {uid}")
+    try:
+        value = stages.source_text(production_root, state, uid)
+    except ContractError as exc:
+        raise ContractError(f"source snapshot changed for unit: {uid}") from exc
     return value, unit, source
 
 
