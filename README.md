@@ -24,15 +24,16 @@ flowchart LR
 
 0.6 CLI：`bridge/production.py init/run/status/sync/claim/collect/refit/release/prune-requests/fork/export-reading-notes/retry/policy/unblock`，以及 `evaluate/cycle/attach/repair/deliver/metrics/failures/record`；宿主命令通过私有 JSON argv 配置。`bridge/host_worker.py` 支持 `--adapter codex|claude|agy|custom`、`--binary`、`--model`、`--custom-cmd`；无命令执行器时由当前宿主通过 `claim --batch` / `collect --dir [--check]` / `refit`（`bridge/production_host_ops.py`）协助执行。确定性前置质量闸门由 `bridge/production_lint.py` 执行；L3 评测前静态覆盖预检由独立的 `bridge/eval_preflight.py` 提供（不修改正式引擎）。构建完成后仍待实测：评测开跑前经 `production_eval.py preflight` 静检，支持按用例并发与 quota 无损暂停续跑；失败按归因退回阅读或综合定向返修，通过后 `deliver` 才导出已测 Skill 及组合清单；`metrics` 与 `record` 分项记录产能和交付证据。默认阶段模块、体裁分块与用途资产见 `skills/book-workflow/references/production-modules-v2.json`（旧 `production-modules.json` 冻结保留以兼容 0.5.2 任务）。原 `l1_extract.py` / `export_portfolio.py` 保留为旧素材实验兼容，不是本次交付入口。
 
-## 五端使用
+## 六端使用
 
 | CLI | 全流程 | 只审计 | 只出图 |
 |---|---|---|---|
 | Codex | `$book <原文路径>` | `$book-audit --task <slug>` | `$book-diagram <描述>` |
 | Kimi | `/skill:book <原文路径>` | `/skill:book-audit --task <slug>` | `/skill:book-diagram <描述>` |
 | Claude / Grok / ZCode | `/book <原文路径>` | `/book-audit --task <slug>` | `/book-diagram <描述>` |
+| DSH（DeepSeek Harness） | `make dsh-install`（有 `dsh` CLI 自动链接导入，无 CLI 自动同步 `~/.dsh/skills/` + `~/.dsh/AGENTS.md`）；或 `make dsh-pack` / `make dsh-pack-full` → `dsh plugin add <tgz>` | 触发 `book-audit` | 触发 `book-diagram` |
 
-也可直接描述“拆书并审计”“补蒸馏思想与文风”或“继续”。Codex 显示插件命名空间时，按 `/skills` 使用完整名称，如 `$book-workflow:book`。Claude、Codex、Kimi、Grok 在本目录的新会话使用项目挂载；ZCode 通过 `plugins.dirs` 直接注册本目录，其他机器克隆仓库后注册自己的克隆。
+也可直接描述“拆书并审计”“补蒸馏思想与文风”或“继续”。Codex 显示插件命名空间时，按 `/skills` 使用完整名称，如 `$book-workflow:book`。Claude、Codex、Kimi、Grok 在本目录的新会话使用项目挂载；ZCode 通过 `plugins.dirs` 直接注册本目录，其他机器克隆仓库后注册自己的克隆；DSH 入口（`package.json` + `cordis.patch.yml` + `index.js`）会**动态发现并监听** `book-workflow` 内的全部内置技能、已安装进 `book-workflow` 的蒸馏 Skill（`books/installed-skills/` 等）以及未来新增的技能与 `agents/*.md`——安装 `book-workflow` 即自动纳入其中全部技能与 agent，新蒸馏完成后可执行 `make dsh-register-skill SKILL=<包目录>` 一步安装进 `book-workflow` 并同步到 DSH（私有已安装 Skill 仍被 git 忽略，公开包 `make dsh-pack` 仅含 4 个内置技能，私人跨机便携包用 `make dsh-pack-full`）。
 
 首次使用按宿主完成项目信任。技能本体是 [skills/book-workflow/SKILL.md](skills/book-workflow/SKILL.md)，快捷技能只转到 commands。解析软链后定位插件根，不从挂载路径推算脚本位置。
 

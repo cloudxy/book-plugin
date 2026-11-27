@@ -1,0 +1,60 @@
+{
+  "name": "dsh-book-workflow",
+  "version": "0.6.0",
+  "license": "AGPL-3.0-or-later",
+  "description": "知识蒸馏与编排调度双主线插件（book-workflow）：按用途产出书籍/人物 Skill，完整阅读、独立复核、实测迁移，交付被测原包和组合清单；保留正式作者分身与程序四闸，不训练模型参数。",
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "agent-skill",
+    "agent-skills",
+    "book-workflow",
+    "distillation",
+    "quality-gates",
+    "workflow"
+  ],
+  "author": {
+    "name": "xuyun"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/cloudxy/book-plugin.git"
+  },
+  "homepage": "https://github.com/cloudxy/book-plugin#readme",
+  "bugs": {
+    "url": "https://github.com/cloudxy/book-plugin/issues"
+  },
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json",
+    "./cordis.patch.yml": "./cordis.patch.yml"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "plugin.json",
+    "README.md",
+    "AGENTS.md",
+    "skills/book",
+    "skills/book-audit",
+    "skills/book-diagram",
+    "skills/book-workflow",
+    "commands",
+    "bridge",
+    "scripts",
+    "vendor"
+  ],
+  "scripts": {
+    "verify": "node --check index.js && python3 scripts/pack_dsh.py --verify-dir ."
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "node": "^22.19.0 || >=24.0.0"
+  }
+}

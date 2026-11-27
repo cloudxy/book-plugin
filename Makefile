@@ -2,7 +2,7 @@ PY := .venv/bin/python
 CANGJIE := vendor/cangjie-skill/scripts/cangjie.py
 SVG_LINT := vendor/svg-diagram/tools/svg-lint/bin/svg-lint.mjs
 
-.PHONY: doctor gates-selftest e2e thinking-test pipeline-test production-test vendor-test production-run production-status production-cycle production-metrics production-sync production-claim-batch production-collect-dir production-refit production-release production-prune portfolio bridge audit compile thinking-audit candidate eval-preflight eval-report publish lint-svg new-book
+.PHONY: doctor gates-selftest e2e thinking-test pipeline-test production-test vendor-test production-run production-status production-cycle production-metrics production-sync production-claim-batch production-collect-dir production-refit production-release production-prune portfolio bridge audit compile thinking-audit candidate eval-preflight eval-report publish lint-svg new-book dsh-pack dsh-pack-full dsh-install dsh-register-skill dsh-verify
 
 doctor: gates-selftest
 	@$(PY) $(CANGJIE) doctor
@@ -133,3 +133,19 @@ new-book:
 			> books/$(BOOK)/PIPELINE_STATE.md; \
 		echo "已建 books/$(BOOK)/（PIPELINE_STATE.md 就绪，阶段 0 待开始）"; \
 		else echo "books/$(BOOK)/ 已存在，跳过（不覆盖断点续跑状态）"; fi
+
+dsh-pack:
+	@python3 scripts/pack_dsh.py --also-latest
+
+dsh-pack-full:
+	@python3 scripts/pack_dsh.py --include-installed --also-latest
+
+dsh-install:
+	@python3 scripts/install_dsh.py $(if $(MODE),--mode "$(MODE)") $(if $(PROFILE),--profile "$(PROFILE)") $(if $(WS),--ws "$(WS)") $(if $(BOOTSTRAP_WS),--bootstrap-ws "$(BOOTSTRAP_WS)") $(if $(LINK),--link) $(if $(INCLUDE_INSTALLED),--include-installed)
+
+dsh-register-skill:
+	@test -n "$(SKILL)" || (echo "用法: make dsh-register-skill SKILL=<已验收Skill目录> [SLUG=<名称>]"; exit 2)
+	@python3 scripts/install_dsh.py --register-skill "$(SKILL)" $(if $(SLUG),--slug "$(SLUG)") $(if $(WS),--ws "$(WS)")
+
+dsh-verify:
+	@python3 scripts/install_dsh.py --verify $(if $(PROFILE),--profile "$(PROFILE)") $(if $(WS),--ws "$(WS)")

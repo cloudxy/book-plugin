@@ -1,20 +1,31 @@
 #!/bin/sh
-# 私有内容守卫：书稿原文、蒸馏产物与可重建运行件绝不进仓库（.gitignore 之外再兜一道）。
+# 私有内容守卫：书稿原文、蒸馏产物、测试目录、本机配置、已安装 Skill 与可重建运行件绝不进仓库（.gitignore 之外再兜一道）。
 # 只拦「进入」（新增/修改/重命名的新路径），放行删除（D）——移除私有内容不该被自己拦下。
-blocked='books .work .venv tools .dsh .zcode/plans'
+blocked='books .work .venv tools .dsh .zcode tests .tests .lock dist'
 fail=0
 while IFS= read -r f; do
+  [ -z "$f" ] && continue
   for b in $blocked; do
     case "$f" in
-      "$b"|"$b"/*) echo "🔴 拦截：$f 属私有/可重建内容（$b/）——已列入 .gitignore，勿提交"; fail=1 ;;
+      "$b"|"$b"/*) echo "🔴 拦截：${f} 属私有/测试/可重建内容（${b}）——已列入 .gitignore，勿提交"; fail=1 ;;
     esac
   done
+  case "$f" in
+    */.lock|*.tgz) echo "🔴 拦截：${f} 属运行时锁文件或本地打包件，勿提交"; fail=1 ;;
+  esac
+  case "$f" in
+    .env.example|*/.env.example) ;;
+    .env|.env.*|*/.env|*/.env.*|worker.json|*/worker.json|*.local.json|*.private.json)
+      echo "🔴 拦截：$f 属本机私有配置或环境变量文件，勿提交"
+      fail=1
+      ;;
+  esac
   case "$f" in
     .agents/skills/book|.agents/skills/book-audit|.agents/skills/book-diagram|.agents/skills/book-workflow) ;;
     .claude/skills/book-workflow) ;;
     .grok/skills/book|.grok/skills/book-audit|.grok/skills/book-diagram|.grok/skills/book-workflow) ;;
     skills/book|skills/book/*|skills/book-audit|skills/book-audit/*|skills/book-diagram|skills/book-diagram/*|skills/book-workflow|skills/book-workflow/*) ;;
-    .agents/skills/*|.claude/skills/*|.grok/skills/*|skills/*|.zcode/skills/*)
+    .agents/skills/*|.claude/skills/*|.grok/skills/*|skills/*)
       echo "🔴 拦截：$f 属项目内已安装的蒸馏 Skill，不进仓库（仅保留插件自身技能入口）"
       fail=1
       ;;

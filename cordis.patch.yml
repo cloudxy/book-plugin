@@ -1,0 +1,3 @@
+- insert:
+    - id: book-workflow
+      name: dsh-book-workflow

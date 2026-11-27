@@ -12,18 +12,20 @@ book-workflow/
 ├── skills/book*/          book / book-audit / book-diagram 快捷技能，转到 commands/
 ├── commands/               三个斜杠命令：book（全流程）、book-audit（只审计）、book-diagram（只出图）
 ├── bridge/                 桥接/审计/构建/产线：production.py / production_lint.py / production_host_ops.py / production_eval.py / host_worker.py / eval_preflight.py；正式路径 thinking_audit.py / build_book_skill.py / eval_book_skill.py 及程序四闸与出图入口
-├── scripts/bootstrap.py    按工作区自举（.venv + dsh 闸门套装，幂等）
+├── scripts/                bootstrap.py（工作区自举）、pack_dsh.py（DSH 插件打包/解包校验）、install_dsh.py（DSH 一键导入安装与装机态核验）
 ├── vendor/                 四件随包依赖（自包含）：cangjie-skill v2.5.0 @ a28de55 ｜ dsh v4.9.26 ｜ svg-diagram c30c9e3 ｜ html-css-to-image v0.4.0 源码快照
-├── tests/                  test_*.py 合同/回归/闸门 e2e（unittest discover，全临时目录隔离）+ COVERAGE.md 映射与原创合成 fixtures
+├── tests/                  本地回归测试与合成夹具（仅本机运行 `make e2e`，不进远端）
 ├── tools/ .dsh/            闸门套装（bootstrap 装入本工作区的运行件，可重建）
 ├── books/ .work/           蒸馏产物与审计任务（私有，不进远端）
 ├── .claude/ .agents/ .grok/ 各 CLI 项目级软链 → 仓内 skills/commands
+├── package.json cordis.patch.yml index.js
+│                           DSH 插件入口（`dsh-book-workflow`，支持 `dsh plugin add <tgz>` 一键导入）
 ├── .zcode-plugin/ .claude-plugin/ plugin.json .agents/plugins/marketplace.json
 │                           打包清单：zcode / claude+grok / 通用 / codex 市场四种宿主格式
-└── Makefile README.md      开发入口（doctor/e2e/bridge/audit/compile）与工作流文档
+└── Makefile README.md      开发入口（doctor/e2e/dsh-pack/dsh-install/bridge/audit/compile）与工作流文档
 ```
 
-## 五端接入（全部项目级，共用仓内源文件）
+## 六端接入（共用仓内源文件）
 
 | CLI | 挂载点 | 入口 |
 |---|---|---|
@@ -32,6 +34,7 @@ book-workflow/
 | kimi | `AGENTS.md` + `.agents/skills` | `/skill:book`、`/skill:book-audit`、`/skill:book-diagram`、`/skill:book-workflow` |
 | grok | `AGENTS.md` + `.grok/skills`（原生入口） | `/book`、`/book-audit`、`/book-diagram`、`/book-workflow` |
 | zcode | 本目录（`plugins.dirs` 直注册；其他机器可克隆到 `~/.zcode/local-plugins/book-workflow` 再注册该克隆） | `/book`、`/book-audit`、`/book-diagram` |
+| dsh | `package.json` + `cordis.patch.yml` + `index.js`（动态发现并监听内置技能 + `books/installed-skills/` 已安装蒸馏技能 + `agents/*.md`；`make dsh-install` 一键安装同步，`make dsh-pack` / `make dsh-pack-full` 打包 `.tgz` 供 `dsh plugin add`） | `book-workflow`、`book`、`book-audit`、`book-diagram` 及全部已安装蒸馏技能与新增 agent |
 
 项目级入口随仓库存在；在本目录启动相应 CLI 的新会话，完成宿主首次要求的项目信任后即可使用。四端均可直接描述“拆书/蒸馏并审计”，按 `skills/book-workflow/SKILL.md` 执行。Claude 通过 `CLAUDE.md` 引入本文件。更改入口后开新会话刷新发现结果。
 
@@ -71,4 +74,4 @@ Codex 若显示插件命名空间，按 `/skills` 中的完整名称调用，例
 
 ## 私有内容（硬约束）
 
-书稿原文、蒸馏产物、已安装到项目中的蒸馏 Skill 与审计任务是使用数据，**不进远端仓库**：`books/`、`.work/`、`.venv/`、`tools/`、`.dsh/`、`.zcode/plans/` 以及 `.agents/skills/`、`.claude/skills/`、`.grok/skills/`、`skills/`、`.zcode/skills/` 下除插件自身四个技能（`book`、`book-audit`、`book-diagram`、`book-workflow`）之外的全部已安装 Skill 均已在 `.gitignore`/`.zcodeignore` 忽略，并由 `.githooks/pre-commit` 兜底拦截（tools/.dsh 可由 bootstrap 重建；.zcode/plans 为本机会话过程产物）。
+书稿原文、蒸馏产物、已安装到项目中的蒸馏 Skill、本地测试目录、本机配置与审计任务是使用或本机开发数据，**不进远端仓库**：`books/`、`.work/`、`.venv/`、`tools/`、`.dsh/`、`.zcode/`、`tests/`、`.tests/`、`.lock`、`.env*`、`worker.json`、`*.local.json`、`*.private.json` 以及 `.agents/skills/`、`.claude/skills/`、`.grok/skills/`、`skills/` 下除插件自身四个技能（`book`、`book-audit`、`book-diagram`、`book-workflow`）之外的全部已安装 Skill 均已在 `.gitignore`/`.zcodeignore` 忽略，并由 `.githooks/pre-commit` 兜底拦截（`tools/`/`.dsh/` 可由 bootstrap 重建；`tests/` 保留于本机供 `make e2e` 回归）。
