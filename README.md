@@ -41,7 +41,7 @@ flowchart LR
 
 1. **整书阅读。** 固定原文版本、译者和范围，独立建立重要思想、论证、分歧和表达样态的覆盖底账。缺原文不蒸馏，污染与未核实章节单独登记。
 2. **联合重建。** 记录完整论证或场景，提出作者习惯假设并寻找竞争解释和反证，区分局部与跨情境倾向。写作者画像、可变推演与写作路径及连贯联合核心；范例展示新问题求解和关键条件改变。没有真实命题关系就留空，不为小说凑哲学体系。
-3. **程序与出图。** 适用程序沿仓颉阶段0–4产出 Bundle，按房规绘 SVG。无程序不凑空 Bundle。四件 vendor 源码保持原样。
+3. **程序与出图（可选）。** 如需为含可执行程序的书籍生成程序 Bundle 或手绘 SVG，可按 [第三方安装指引](vendor/README.md) 自行决定是否安装 `cangjie-skill`、`dsh-distillation-director` 或 `svg-diagram`；不安装不影响思想、叙事与知识蒸馏主产线。
 4. **来源核查。** 引文与上下文逐字匹配，独立复核语义、说话者、关系、核心、表达、范例和覆盖。程序另走桥接与四闸。
 5. **候选和实测。** 候选入口内嵌作者定向、联合核心及表达机制，按需展开模型和范例。干净会话实答未见任务，比较无Skill、实际旧版、充分检索、摘要模仿和新版，关键题复跑及材料移除仅作诊断。匿名评审保留完整回答并绑定实际输出。
 6. **验收和发布。** 作者认知、作者表达、忠实、推演与效用分别达标，适用项低于2不能平均通过。正式15组覆盖运行习惯、路径和表达的正常/变化情境，用户审阅后发布同一原包。分别报告阅读、重建、运行、实际验收与发布状态。
@@ -78,7 +78,7 @@ bridge/
 scripts/bootstrap.py               按工作区自举，幂等
 tests/                             合同/回归/闸门 e2e（全临时目录隔离）、COVERAGE.md 映射与原创合成夹具
 docs/                              设计与验收方法，不作为技能加载
-vendor/                            固定随包依赖，不修改其源码
+vendor/                            仅保留第三方可选开源项目说明与安装指引（README.md + UPSTREAM.json），不随仓分发源码
 books/ .work/                      私有源文、蒸馏、候选、回答与评审
 tools/ .dsh/ .venv/                自举生成的工作区运行件
 ```
@@ -98,24 +98,23 @@ books/<slug>/
   eval/                            保留题、实际回答和评审不进入运行包
 ```
 
-`books/`、`.work/`、`.venv/`、`tools/`、`.dsh/` 不进远端。候选与正式包不默认复制整书；短证据和上下文元数据随包，查全文可配置用户的本地来源。编译与验收清单绑定输入和文件哈希，修改后旧通过记录失效。
+`books/`、`.work/`、`.venv/`、`tools/`、`.dsh/`、`tests/`、`dist/` 以及第三方源码目录 `vendor/*/`（仅保留 `vendor/README.md` 与 `vendor/UPSTREAM.json`）均不进远端。候选与正式包不默认复制整书；短证据和上下文元数据随包，查全文可配置用户的本地来源。编译与验收清单绑定输入和文件哈希，修改后旧通过记录失效。
 
 ## 环境与命令
 
-Python ≥3.10，PyYAML、PyMuPDF、html-css-to-image 0.4.0 源码快照；Node 用于 svg-lint。工作区自举：
+核心运行仅需 Python ≥3.10、`PyYAML` 与 `PyMuPDF`；Node 及 `cangjie-skill` / `dsh-distillation-director` / `svg-diagram` / `html-css-to-image` 均为**可选第三方项目**（不随仓分发源码，协议与自助下载命令见 [`vendor/README.md`](vendor/README.md) 与 [`vendor/UPSTREAM.json`](vendor/UPSTREAM.json)）。工作区自举：
 
 ```bash
 python3 scripts/bootstrap.py <工作区根>
 make doctor
-make e2e                 # unittest discover 全量：闸门 e2e + 思想/作者/生产/依赖合同 + 覆盖映射闸
-                         # 合成测试不代表真人作者效果；测试架构见 docs/designs/testing/test-architecture.md
+make e2e                 # 本地 unittest discover 全量回归（测试架构见 docs/designs/testing/test-architecture.md）
 ```
 
-依赖固定提交及发布渠道见 [`vendor/UPSTREAM.json`](vendor/UPSTREAM.json)，本次变更见 [0.6.0 更新记录](docs/releases/0.6.0.md)，前版变更见 [0.5.2 记录](docs/releases/0.5.2.md) 与 [0.5.1 记录](docs/releases/0.5.1.md)。HTML 客户端 0.4.0 是固定提交的源码快照，安装使用随包 wheel；自举会升级已安装的旧版。上游测试另需 `jsonschema`：
+本次变更见 [0.6.0 更新记录](docs/releases/0.6.0.md)，前版变更见 [0.5.2 记录](docs/releases/0.5.2.md) 与 [0.5.1 记录](docs/releases/0.5.1.md)。若你已自行下载上述可选第三方并希望跑其上游测试（另需 `jsonschema`）：
 
 ```bash
 .venv/bin/python -m pip install 'jsonschema>=4,<5'
-make vendor-test         # 集成回归 + 仓颉、HTML 客户端、SVG 的上游测试
+make vendor-test         # 仅对本机已安装的可选第三方运行上游测试，未安装项自动跳过
 ```
 
 拆书本身由宿主按技能读取原文和写入思想内容，CLI 不会用正则自动生成书的思想。文件合同见 [重建指南](skills/book-workflow/references/distill-thinking.md)。
@@ -155,7 +154,7 @@ make lint-svg FILE=<图.svg>
 
 四闸分别检查 G-66 池覆盖、G-67 日期锚、G-68 证据闭包、SVG 引用及 lint；各自不能证明整书思想和口吻已通过。回源/G-67 修 R 层，G-66 补采或复核淘汰，G-68 重建证据包及查 id 映射，图件失败修图补引用。
 
-html-css-to-image 是可选栅格客户端，只在明确要求且有 `HCTI_API_ID` 与 `HCTI_API_KEY` 时处理书树外 HTML/CSS；无密钥不调用，不进四闸。dsh 侧 AGPL 源码保持完整且不修改，通过进程级调用组合；其他 vendor 的许可证与再分发边界见 AGENTS。
+html-css-to-image 是可选栅格客户端，只在用户自行安装且显式配置 `HCTI_API_ID` 与 `HCTI_API_KEY` 时处理书树外 HTML/CSS；未安装或无密钥时不调用，不进四闸。全部第三方可选项目的许可证与自助安装方式见 [`vendor/README.md`](vendor/README.md)。
 
 ## 版本与验证范围
 

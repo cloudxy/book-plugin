@@ -2,8 +2,8 @@
 """pack_dsh.py —— 打包并校验 dsh-book-workflow DSH 插件发布包（.tgz）。
 
 支持两种打包模式：
-  1. 默认（公开纯净发行包）：严格按白名单打包插件本体（4 个内置技能 + commands/bridge/scripts/vendor + 可选 agents/），
-     绝不带入 books/、.work/、tests/、.venv/、__pycache__、.lock、.env 等私有或临时内容；
+  1. 默认（公开纯净发行包）：严格按白名单打包插件本体（4 个内置技能 + commands/bridge/scripts + vendor 说明清单 + 可选 agents/），
+     绝不带入任何第三方开源项目源码（vendor/*/）以及 books/、.work/、tests/、.venv/、__pycache__、.lock、.env 等私有或临时内容；
      可安全发布到 GitHub Release，供任意机器 `dsh plugin add <tgz>` 一键导入。
   2. `--include-installed`（个人全量便携包）：在插件本体之外，把本机已安装进入 book-workflow 的蒸馏 Skill
      （`books/installed-skills/*` 及 `skills/` 下额外技能，仅取 Skill 包自身，不带原始书稿与 pipeline 状态）
@@ -40,6 +40,8 @@ ROOT_FILES = (
     'plugin.json',
     'README.md',
     'AGENTS.md',
+    'vendor/README.md',
+    'vendor/UPSTREAM.json',
 )
 
 INCLUDE_DIRS = (
@@ -50,12 +52,16 @@ INCLUDE_DIRS = (
     'commands',
     'bridge',
     'scripts',
-    'vendor',
 )
 
 OPTIONAL_DIRS = (
     'agents',
 )
+
+VENDOR_ALLOWED_FILES = frozenset({
+    'vendor/README.md',
+    'vendor/UPSTREAM.json',
+})
 
 REQUIRED_FILES = (
     'package.json',
@@ -77,11 +83,8 @@ REQUIRED_FILES = (
     'scripts/bootstrap.py',
     'scripts/pack_dsh.py',
     'scripts/install_dsh.py',
+    'vendor/README.md',
     'vendor/UPSTREAM.json',
-    'vendor/dsh-distillation-director/LICENSE',
-    'vendor/cangjie-skill/LICENSE',
-    'vendor/svg-diagram/LICENSE',
-    'vendor/html-css-to-image/LICENSE',
 )
 
 FORBIDDEN_DIR_NAMES = frozenset({
@@ -232,9 +235,10 @@ def is_forbidden_relpath(relpath, allow_installed_skills=False):
         return 'empty path'
     if '..' in parts:
         return 'path traversal'
-    # Top-level tools/ is workspace runtime; vendor/svg-diagram/tools/ is allowed upstream source.
     if parts[0] == 'tools':
         return 'workspace runtime tools/'
+    if parts[0] == 'vendor' and norm not in VENDOR_ALLOWED_FILES:
+        return 'third-party vendor source %s (must not be redistributed)' % norm
     for seg in parts[:-1]:
         if seg in FORBIDDEN_DIR_NAMES:
             return 'forbidden directory %s' % seg

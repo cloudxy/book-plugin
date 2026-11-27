@@ -44,3 +44,8 @@ skills/*
 !skills/book-audit/
 !skills/book-diagram/
 !skills/book-workflow/
+
+# ===== 第三方可选开源依赖：仅保留说明与元数据，源码由用户按 vendor/README.md 自行下载，绝不进仓库 =====
+vendor/*
+!vendor/README.md
+!vendor/UPSTREAM.json

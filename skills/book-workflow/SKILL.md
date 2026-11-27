@@ -3,7 +3,7 @@ name: book-workflow
 description: 蒸馏书籍、人物材料、长视频或播客，按用途生成可迁移的知识、思想、叙事或表达 Skill；编排全文阅读、综合、复核、实测和组合清单交付，支持批量、恢复与定向返修。保留正式作者分身和程序四闸路径。
 metadata:
   book-workflow.version: "0.6.0"
-  vendors: cangjie-skill v2.5.0 @ a28de55 ｜ dsh-distillation-director v4.9.26 ｜ svg-diagram @ c30c9e3 ｜ html-css-to-image v0.4.0 源码快照
+  optional-third-party: cangjie-skill (MIT) ｜ dsh-distillation-director (AGPL-3.0) ｜ svg-diagram (MIT) ｜ html-css-to-image (MIT)（不随仓分发，按需见 vendor/README.md）
 ---
 
 # book-workflow
@@ -76,19 +76,19 @@ books/<slug>/
 
 ## 二 程序能力与出图
 
-原文包含需要交付的计算、流程、排障或可执行框架时，完整读 `$PLUGIN/vendor/cangjie-skill/SKILL.md`，沿其阶段0–4生成 `.cangjie/capabilities/` Bundle、能力卡与压力测试记录。程序能力的 V1/V2/V3、RIA++ 和晋级纪律沿用上游；思想与叙事仍由本技能定义。
+原文包含需要交付的计算、流程、排障或可执行框架时，先确认用户已按 `$PLUGIN/vendor/README.md` 自行下载 `cangjie-skill`，完整读 `$PLUGIN/vendor/cangjie-skill/SKILL.md`，沿其阶段0–4生成 `.cangjie/capabilities/` Bundle、能力卡与压力测试记录（未安装时告知用户按 `vendor/README.md` 自行决定是否安装）。程序能力的 V1/V2/V3、RIA++ 和晋级纪律沿用上游；思想与叙事仍由本技能定义。
 
 没有程序时，在 model 中登记 `procedures.status: not_applicable` 和范围原因，交由来源复核，不制造空 Bundle。已有 Bundle 不能宣称不适用；原有程序 single/pack 模式继续按其 Bundle 工作。
 
 ### SVG 出图
 
-需要图时先读 `$PLUGIN/vendor/svg-diagram/SKILL.md`。能力图放 `.cangjie/capabilities/resources/` 并在卡片正文与 Bundle resources 声明；overview/digest 图放书树 `assets/`，正文相对引用。图文一致，lint error 清零：
+需要图时先确认用户已按 `$PLUGIN/vendor/README.md` 自行下载 `svg-diagram`，再读 `$PLUGIN/vendor/svg-diagram/SKILL.md`（未安装时告知安装指引）。能力图放 `.cangjie/capabilities/resources/` 并在卡片正文与 Bundle resources 声明；overview/digest 图放书树 `assets/`，正文相对引用。图文一致，lint error 清零：
 
 ```bash
 node "$PLUGIN/vendor/svg-diagram/tools/svg-lint/bin/svg-lint.mjs" <图.svg>
 ```
 
-仅用户明确要求栅格图，且已有 `HCTI_API_ID`、`HCTI_API_KEY` 时，先读 html-css-to-image 的 SKILL，再用 `bridge/render_html_image.py` 处理书树以外的 HTML/CSS。它不进四闸，也不替代 SVG 闸；无密钥不调用。
+仅用户明确要求栅格图，且已自行安装 `html-css-to-image` 并配置 `HCTI_API_ID`、`HCTI_API_KEY` 时，用 `bridge/render_html_image.py` 处理书树以外的 HTML/CSS。它不进四闸，也不替代 SVG 闸；未安装或无密钥不调用。
 
 ## 三 来源核查与适用程序四闸
 
@@ -143,6 +143,6 @@ $PY "$PLUGIN/bridge/build_book_skill.py" candidate --book-dir "$BOOK" --source "
 
 ## 权威与边界
 
-本技能和 references 定义思想、叙事、候选构建与行为验收；仓颉定义程序能力，dsh 定义程序三闸，svg-diagram 定义图件房规。四件 vendor 源码不改；通过进程级调用组合。文件合同由 `bridge/` 实现，设计背景见 `docs/designs/judgment/`。
+本技能和 references 定义思想、叙事、候选构建与行为验收；仓颉（MIT）、dsh（AGPL-3.0）、svg-diagram（MIT）与 html-css-to-image（MIT）均为可选第三方开源项目，**不随仓分发源码**，由使用者审阅协议后按 `vendor/README.md` 自行决定是否下载并通过进程级调用组合。文件合同由 `bridge/` 实现，设计背景见 `docs/designs/judgment/`。
 
 普通 Skill 文件不改变模型权重。以原文语义和实际回答验证思想是否发挥作用；不能以引用数、文件数、字段齐全或模型自述“已理解”证明思考能力。

@@ -13,7 +13,7 @@ book-workflow/
 ├── commands/               三个斜杠命令：book（全流程）、book-audit（只审计）、book-diagram（只出图）
 ├── bridge/                 桥接/审计/构建/产线：production.py / production_lint.py / production_host_ops.py / production_eval.py / host_worker.py / eval_preflight.py；正式路径 thinking_audit.py / build_book_skill.py / eval_book_skill.py 及程序四闸与出图入口
 ├── scripts/                bootstrap.py（工作区自举）、pack_dsh.py（DSH 插件打包/解包校验）、install_dsh.py（DSH 一键导入安装与装机态核验）
-├── vendor/                 四件随包依赖（自包含）：cangjie-skill v2.5.0 @ a28de55 ｜ dsh v4.9.26 ｜ svg-diagram c30c9e3 ｜ html-css-to-image v0.4.0 源码快照
+├── vendor/                 仅保留第三方可选开源依赖说明（README.md + UPSTREAM.json），不随仓分发第三方源码（用户按需自行下载）
 ├── tests/                  本地回归测试与合成夹具（仅本机运行 `make e2e`，不进远端）
 ├── tools/ .dsh/            闸门套装（bootstrap 装入本工作区的运行件，可重建）
 ├── books/ .work/           蒸馏产物与审计任务（私有，不进远端）
@@ -60,18 +60,18 @@ Codex 若显示插件命名空间，按 `/skills` 中的完整名称调用，例
 
 - **单一事实源**：skills/commands/bridge/vendor 只在本目录改；五端挂载点全是软链或清单，改完即更新，无副本同步。
 - **同步走 GitHub**：上游 `cloudxy/book-plugin`；改动 `git pull → commit → push`（pre-commit 钩子兜底拦截私有内容）。其他机器是否克隆、克隆到哪里，由各机器自定。
-- **vendor 升级**：替换 `vendor/<名>/` → 递增 `.zcode-plugin/plugin.json` 等四份清单版本与 SKILL.md 的 `vendors:` 登记 → `make doctor && make e2e` 回归。
+- **第三方可选依赖管理**：本仓库**不直接存放或分发**任何第三方开源项目源码，`vendor/` 仅保留 `vendor/README.md`（安装指引）与 `vendor/UPSTREAM.json`（参考提交与协议清单）；使用者审阅许可证后自行决定是否下载到 `vendor/<名>/`（已被 `.gitignore`/`.zcodeignore`/`.githooks/pre-commit` 忽略并拦截）。更新参考版本时同步 `vendor/UPSTREAM.json` 与 `vendor/README.md`，运行 `make doctor && make e2e` 回归。
 - **回归**：`make e2e`（unittest discover 全量：闸门 e2e + thinking/persona/pipeline/production/vendor 合同 + 覆盖映射闸）+ `make doctor`。合成结构测试不能冒充真实书籍或人物 Skill 的效果通过；真实产物及验收记录留私有目录。测试分层、不变量与决策记录见 [docs/designs/testing/test-architecture.md](docs/designs/testing/test-architecture.md)；新增 bridge 模块须同步 `tests/COVERAGE.md`，否则 `make e2e` 红。
 
-### vendor 许可证（再分发边界）
+### 第三方可选项目说明（不随仓分发，见 `vendor/README.md`）
 
-| vendor | 许可证 | 边界 |
+| 第三方项目 | 许可证 | 边界（均由用户自行决定是否下载） |
 |---|---|---|
-| cangjie-skill | MIT | 宽松；保留其 LICENSE 与署名即可 |
-| svg-diagram | MIT | 同上 |
-| dsh-distillation-director | **AGPL-3.0** | 允许随仓库整体再分发（完整保留其 LICENSE 与源码）；**不得改动其源码**，除非接受改动部分以 AGPL 开源。本仓库与其边界是**进程级调用**（bridge 调 tools/ 脚本），属聚合而非衍生 |
-| html-css-to-image | MIT | 上游 Python 客户端 0.4.0 固定源码快照不改源码；`SKILL.md` 只是本仓库的调用说明。进程级调用 `bridge/render_html_image.py`。无密钥不访问网络，不进四闸 |
+| cangjie-skill | MIT | 可选：仅为含可执行程序/流程的书籍生成程序能力 Bundle；不装不影响主蒸馏产线 |
+| svg-diagram | MIT | 可选：`/book-diagram` 房规与 `svg-lint`；不装不影响主蒸馏产线 |
+| dsh-distillation-director | **AGPL-3.0-or-later** | 可选：程序能力三闸；**不随仓分发其源码**，用户若需使用请按 `vendor/README.md` 自行下载并通过独立进程级调用组合 |
+| html-css-to-image | MIT | 可选：书树外 HTML/CSS 栅格出图客户端；未安装或无密钥时不调用、不进四闸 |
 
-## 私有内容（硬约束）
+## 私有内容与第三方源码守卫（硬约束）
 
-书稿原文、蒸馏产物、已安装到项目中的蒸馏 Skill、本地测试目录、本机配置与审计任务是使用或本机开发数据，**不进远端仓库**：`books/`、`.work/`、`.venv/`、`tools/`、`.dsh/`、`.zcode/`、`tests/`、`.tests/`、`.lock`、`.env*`、`worker.json`、`*.local.json`、`*.private.json` 以及 `.agents/skills/`、`.claude/skills/`、`.grok/skills/`、`skills/` 下除插件自身四个技能（`book`、`book-audit`、`book-diagram`、`book-workflow`）之外的全部已安装 Skill 均已在 `.gitignore`/`.zcodeignore` 忽略，并由 `.githooks/pre-commit` 兜底拦截（`tools/`/`.dsh/` 可由 bootstrap 重建；`tests/` 保留于本机供 `make e2e` 回归）。
+书稿原文、蒸馏产物、已安装到项目中的蒸馏 Skill、本地测试目录、本地打包件、第三方开源依赖源码、本机配置与审计任务均**不进远端仓库**：`books/`、`.work/`、`.venv/`、`tools/`、`.dsh/`、`.zcode/`、`tests/`、`.tests/`、`dist/`、`*.tgz`、`.lock`、`.env*`、`worker.json`、`*.local.json`、`*.private.json`、`vendor/*`（除 `vendor/README.md`、`vendor/UPSTREAM.json` 之外）以及 `.agents/skills/`、`.claude/skills/`、`.grok/skills/`、`skills/` 下除插件自身四个技能（`book`、`book-audit`、`book-diagram`、`book-workflow`）之外的全部已安装 Skill 均已在 `.gitignore`/`.zcodeignore` 忽略，并由 `.githooks/pre-commit` 兜底拦截。

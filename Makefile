@@ -5,22 +5,30 @@ SVG_LINT := vendor/svg-diagram/tools/svg-lint/bin/svg-lint.mjs
 .PHONY: doctor gates-selftest e2e thinking-test pipeline-test production-test vendor-test production-run production-status production-cycle production-metrics production-sync production-claim-batch production-collect-dir production-refit production-release production-prune portfolio bridge audit compile thinking-audit candidate eval-preflight eval-report publish lint-svg new-book dsh-pack dsh-pack-full dsh-install dsh-register-skill dsh-verify
 
 doctor: gates-selftest
-	@$(PY) $(CANGJIE) doctor
-	@echo "—— svg-diagram（图件闸依赖）——"
-	@if command -v node >/dev/null 2>&1; then \
+	@echo "—— cangjie-skill（可选程序能力）——"
+	@if [ -f "$(CANGJIE)" ]; then \
+		$(PY) $(CANGJIE) doctor; \
+	else echo "ℹ cangjie-skill 未安装（可选；如需程序能力 Bundle 请按 vendor/README.md 自行下载）"; fi
+	@echo "—— svg-diagram（可选图件闸依赖）——"
+	@if [ -f "$(SVG_LINT)" ] && command -v node >/dev/null 2>&1; then \
 		node --version; \
 		node $(SVG_LINT) vendor/svg-diagram/gallery/01-architecture-skill-loading.svg; \
+	elif [ ! -f "$(SVG_LINT)" ]; then echo "ℹ svg-diagram 未安装（可选；如需 SVG 房规与 svg-lint 请按 vendor/README.md 自行下载）"; \
 	else echo "▲ node 缺失：图件闸 svg-lint 判不适用（引用完整性检查不受影响）"; fi
-	@echo "—— dsh 安装态 ——"
-	@$(PY) tools/check_install_state.py || true
+	@echo "—— dsh 安装态（可选）——"
+	@if [ -f tools/check_install_state.py ]; then \
+		$(PY) tools/check_install_state.py || true; \
+	else echo "ℹ dsh-distillation-director 未安装（可选程序三闸；见 vendor/README.md）"; fi
 	@echo "—— html-css-to-image（可选出图，无密钥不调用）——"
-	@$(PY) bridge/render_html_image.py --check
+	@$(PY) bridge/render_html_image.py --check || echo "ℹ html-css-to-image 未安装（可选，不影响主产线；见 vendor/README.md）"
 
 gates-selftest:
-	@$(PY) tools/_bandid.py
-	@$(PY) tools/check_pool_coverage.py --selftest
-	@$(PY) tools/check_anchor_consistency.py --selftest
-	@$(PY) tools/check_evidence_closure.py --selftest
+	@if [ -f tools/_bandid.py ]; then \
+		$(PY) tools/_bandid.py && \
+		$(PY) tools/check_pool_coverage.py --selftest && \
+		$(PY) tools/check_anchor_consistency.py --selftest && \
+		$(PY) tools/check_evidence_closure.py --selftest; \
+	else echo "ℹ tools/ 未初始化（可选 dsh 程序三闸未安装，跳过三闸自证；见 vendor/README.md）"; fi
 
 # 回归运行器：unittest discover 收 tests/test_*.py（含全隔离的 test_gates_e2e）。
 # 分项 target 用 -k 按模块名过滤；全部零额外依赖（stdlib unittest）。
@@ -28,10 +36,16 @@ e2e:
 	@$(PY) -B -m unittest discover -s tests -p 'test_*.py'
 
 vendor-test:
-	@$(PY) -B -m unittest discover -s tests -p 'test_*.py' -k vendor
-	@$(PY) -B -m unittest discover -s vendor/cangjie-skill/tests
-	@$(PY) -B -m unittest discover -s vendor/html-css-to-image/tests
-	@cd vendor/svg-diagram && node --test 'tools/svg-lint/test/**/*.test.mjs'
+	@if [ -d vendor/cangjie-skill/tests ]; then \
+		$(PY) -B -m unittest discover -s tests -p 'test_*.py' -k vendor && \
+		$(PY) -B -m unittest discover -s vendor/cangjie-skill/tests; \
+	else echo "ℹ vendor/cangjie-skill 未安装，跳过其上游测试"; fi
+	@if [ -d vendor/html-css-to-image/tests ]; then \
+		$(PY) -B -m unittest discover -s vendor/html-css-to-image/tests; \
+	else echo "ℹ vendor/html-css-to-image 未安装，跳过其上游测试"; fi
+	@if [ -d vendor/svg-diagram/tools/svg-lint/test ]; then \
+		(cd vendor/svg-diagram && node --test 'tools/svg-lint/test/**/*.test.mjs'); \
+	else echo "ℹ vendor/svg-diagram 未安装，跳过其上游测试"; fi
 
 production-test:
 	@$(PY) -B -m unittest discover -s tests -p 'test_*.py' -k production
