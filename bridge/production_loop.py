@@ -35,7 +35,7 @@ def _bound(root, state, accepted):
     return built
 
 
-def evaluate(root, suite, source_context, worker=None, loading="inline"):
+def evaluate(root, suite, source_context, worker=None, loading="inline", parallel=1, allow_incomplete=False):
     root = Path(root).resolve()
     prod.status(root)
     state = prod.read_state(root)
@@ -45,10 +45,20 @@ def evaluate(root, suite, source_context, worker=None, loading="inline"):
     while run.exists():
         n += 1
         run = root / "evaluations" / f"{built['build_id'][:12]}-{n:02d}"
-    prepare(package, suite, run, source_context, "candidate", loading, production=root, consumed=state.get("consumed_held_out"))
+    prepare(package, suite, run, source_context, "candidate", loading, production=root,
+            consumed=state.get("consumed_held_out"), allow_incomplete=allow_incomplete)
     if not worker:
         return {"status": "prepared", "run": str(run), "next": "answer and review with production_eval.py packets, then production.py attach"}
-    execute(run, worker)
+    outcome = execute(run, worker, parallel=parallel)
+    if outcome.get("paused"):
+        return {
+            "status": "paused-quota",
+            "run": str(run),
+            "build_id": built["build_id"],
+            "paused": outcome["paused"],
+            "pending": outcome.get("pending", []),
+            "next": f"resume with production_eval.py run --run {run}, then production.py attach",
+        }
     return attach(root, run)
 
 
@@ -166,7 +176,12 @@ def cycle(root, suite, source_context, worker, max_rounds=2, parallel=2, loading
         if stage not in {"built", "test-failed"}:
             return {"status": "stopped-before-test", "stage": stage, "blocked": current["lifecycle"]["blocked"],
                     "stop_reason": current.get("stop_reason"), "rounds": history}
-        evaluated = evaluate(root, suite, source_context, worker, loading)
+        evaluated = evaluate(root, suite, source_context, worker, loading, parallel=parallel)
+        if evaluated["status"] == "paused-quota":
+            history.append({"round": round_no, "build_id": evaluated.get("build_id"), "evaluation": "paused-quota",
+                            "run": evaluated["run"], "pending": evaluated.get("pending", [])})
+            return {"status": "paused-quota", "run": evaluated["run"], "build_id": evaluated.get("build_id"),
+                    "paused": evaluated["paused"], "pending": evaluated.get("pending", []), "rounds": history}
         history.append({"round": round_no, "build_id": evaluated["build_id"], "evaluation": evaluated["status"],
                         "failed_cases": evaluated["failed_cases"]})
         if evaluated["status"] == "passed":

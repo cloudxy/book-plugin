@@ -9,6 +9,16 @@ while IFS= read -r f; do
       "$b"|"$b"/*) echo "🔴 拦截：$f 属私有/可重建内容（$b/）——已列入 .gitignore，勿提交"; fail=1 ;;
     esac
   done
+  case "$f" in
+    .agents/skills/book|.agents/skills/book-audit|.agents/skills/book-diagram|.agents/skills/book-workflow) ;;
+    .claude/skills/book-workflow) ;;
+    .grok/skills/book|.grok/skills/book-audit|.grok/skills/book-diagram|.grok/skills/book-workflow) ;;
+    skills/book|skills/book/*|skills/book-audit|skills/book-audit/*|skills/book-diagram|skills/book-diagram/*|skills/book-workflow|skills/book-workflow/*) ;;
+    .agents/skills/*|.claude/skills/*|.grok/skills/*|skills/*|.zcode/skills/*)
+      echo "🔴 拦截：$f 属项目内已安装的蒸馏 Skill，不进仓库（仅保留插件自身技能入口）"
+      fail=1
+      ;;
+  esac
 done <<PATHS
 $(git diff --cached --name-status | awk '$1 !~ /^D/ {print $NF}')
 PATHS

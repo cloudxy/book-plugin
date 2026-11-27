@@ -49,23 +49,70 @@ def model(units, profiles=("knowledge",), v2=True):
 def result(packet, profiles=None):
     stage = packet["stage"]
     profiles = profiles or packet.get("product", {}).get("profiles", ["knowledge"])
+    contract = str(packet.get("output_contract", ""))
+    mod_ver = (packet.get("module") or {}).get("version", "")
     if stage == "read":
         kind = next(t for t in packet["entry_types"] if t != "other")
-        return {"covered_units": [packet["task_id"]], "findings": FINDINGS,
+        body = {"covered_units": [packet["task_id"]], "findings": FINDINGS,
                 "entries": [{"type": kind, "content": "Conditions precede conclusions.", "voice": "author",
                              "status": "explicit", "reality": "method-or-viewpoint"}],
                 "risk_flags": [], "limitations": ["Synthetic fixture only"], "open_connections": []}
+        if "chapter_coverage" in contract or contract == "read/3" or mod_ver == "read/3":
+            body["chapter_coverage"] = []
+        return body
     if stage == "merge":
-        return {"covered_units": [u for r in packet["inputs"].values() for u in r["covered_units"]], "findings": FINDINGS,
+        covered = [u for r in packet["inputs"].values() for u in r["covered_units"]]
+        return {"covered_units": covered, "findings": f"{FINDINGS} ({', '.join(covered)}).",
                 "conflicts": [], "limitations": ["Synthetic fixture only"], "open_connections": []}
     if stage == "audit-part":
         return {"decisions": {u: {"verdict": "pass", "problems": [], "reason": "Synthetic audit."} for u in packet["items"]},
                 "notes": "Synthetic, not a real audit."}
+    if stage == "synthesize-plan":
+        units = list(packet["source_units"])
+        cap = {"id": "conditional", "kind": "thought" if "thought" in profiles else "knowledge", "name": "Conditional evidence",
+               "trigger": "Uncertain reversible choice", "actions": ["Specify prediction", "Observe before generalizing"],
+               "conditions": ["Change is reversible"], "changes": ["Irreversible cost requires other evidence"],
+               "evidence": units, "primary_evidence": units[:1], "epistemic_status": "reconstructed",
+               "voice": "author", "reality": "method-or-viewpoint"}
+        planned_episodes = ([{"id": "trial-path", "capabilities": ["conditional"], "evidence": units[:1]}]
+                            if "thought" in profiles else [])
+        planned_habits = ([{"id": "classify-first", "name": "Classify before acting", "evidence": units[:1]}]
+                          if "thought" in profiles else [])
+        return {"schema_version": "synthesize-plan/1",
+                "description": "Use for reversible choices with uncertain evidence.",
+                "core": "State the prediction and conditions before trying a reversible change.",
+                "uses": ["Explain conditional decisions"],
+                "inputs": ["The user's facts and the decision at hand"],
+                "limits": ["Synthetic fixture; no quality evidence"],
+                "procedures": {"status": "not_applicable", "reason": "Explanatory capability, no executable procedure"},
+                "capabilities": [cap],
+                "planned_examples": [{"id": "shop", "capabilities": ["conditional"], "focus": "Reversible vs irreversible trial"}],
+                "planned_episodes": planned_episodes,
+                "planned_habits": planned_habits,
+                "needs_profile": "expression" in profiles}
     if stage == "synthesize":
-        return model(packet["source_units"], profiles)
+        data = model(packet["source_units"], profiles)
+        if "primary_evidence" in contract or packet.get("plan"):
+            for cap in data["capabilities"]:
+                cap["primary_evidence"] = list(cap["evidence"])[:1]
+        return data
+    if stage == "review-target":
+        ids = packet.get("decision_ids") or packet.get("assigned", [])
+        return {"decisions": {i: {"verdict": "pass", "reason": "Synthetic control-flow fixture."} for i in ids},
+                "blocking_issues": [], "advisory_notes": [], "repairs": [],
+                "coverage_assessment": "Synthetic, not real source review."}
+    if stage == "review-coverage":
+        return {"blocking_issues": [], "advisory_notes": [], "repairs": [],
+                "coverage_assessment": "Synthetic, not real source review."}
     if stage in {"review", "review-part"}:
-        body = {"decisions": {i: {"verdict": "pass", "reason": "Synthetic control-flow fixture."} for i in packet["decision_ids"]},
-                "issues": [], "repairs": [], "coverage_assessment": "Synthetic, not real source review."}
+        graded = "blocking_issues" in contract or contract in {"review/3", "review-part/2"} or mod_ver in {"review/3", "review-part/2"}
+        decisions = {i: {"verdict": "pass", "reason": "Synthetic control-flow fixture."} for i in packet["decision_ids"]}
+        if graded:
+            body = {"decisions": decisions, "blocking_issues": [], "advisory_notes": [], "repairs": [],
+                    "coverage_assessment": "Synthetic, not real source review."}
+        else:
+            body = {"decisions": decisions, "issues": [], "repairs": [],
+                    "coverage_assessment": "Synthetic, not real source review."}
         return {"verdict": "pass", **body} if stage == "review" else body
     raise AssertionError(stage)
 

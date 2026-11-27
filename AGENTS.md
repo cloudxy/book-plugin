@@ -1,6 +1,6 @@
 # AGENTS.md — book-workflow 工作区
 
-book-workflow：知识蒸馏闭环工作流插件，v0.5.2。**双主线：按用途蒸馏书籍/人物 Skill；编排调度完整阅读、综合、复核、实测、恢复与组合清单交付。** 不涉及模型参数训练。正式作者分身继续按既有完整构思、习惯与路径联合重建及验收合同运行。程序能力继续由 cangjie-skill 生成、dsh 三闸+图件闸核验；svg-diagram 负责房规 SVG。html-css-to-image 0.4.0 源码快照 可选，无密钥不调用、不进四闸。本目录是插件开发现场，skills/commands/bridge/vendor 只在这里更新；zcode 经 `~/.zcode/cli/config.json` 的 `plugins.dirs` 直接加载。上游 https://github.com/cloudxy/book-plugin 是唯一共同源；其他机器克隆、注册并 git pull 后开新会话加载更新。
+book-workflow：知识蒸馏闭环工作流插件，v0.6.0。**双主线：按用途蒸馏书籍/人物 Skill；编排调度完整阅读、综合、复核、实测、恢复与组合清单交付。** 不涉及模型参数训练。正式作者分身继续按既有完整构思、习惯与路径联合重建及验收合同运行。程序能力继续由 cangjie-skill 生成、dsh 三闸+图件闸核验；svg-diagram 负责房规 SVG。html-css-to-image 0.4.0 源码快照 可选，无密钥不调用、不进四闸。本目录是插件开发现场，skills/commands/bridge/vendor 只在这里更新；zcode 经 `~/.zcode/cli/config.json` 的 `plugins.dirs` 直接加载。上游 https://github.com/cloudxy/book-plugin 是唯一共同源；其他机器克隆、注册并 git pull 后开新会话加载更新。
 
 ## 目录
 
@@ -11,7 +11,7 @@ book-workflow/
 ├── skills/book-workflow/   工作流权威定义（思想/叙事、程序、审计、候选、实测与发布）
 ├── skills/book*/          book / book-audit / book-diagram 快捷技能，转到 commands/
 ├── commands/               三个斜杠命令：book（全流程）、book-audit（只审计）、book-diagram（只出图）
-├── bridge/                 桥接/审计/构建：thinking_audit.py / build_book_skill.py / eval_book_skill.py；保留程序四闸与出图入口
+├── bridge/                 桥接/审计/构建/产线：production.py / production_lint.py / production_host_ops.py / production_eval.py / host_worker.py / eval_preflight.py；正式路径 thinking_audit.py / build_book_skill.py / eval_book_skill.py 及程序四闸与出图入口
 ├── scripts/bootstrap.py    按工作区自举（.venv + dsh 闸门套装，幂等）
 ├── vendor/                 四件随包依赖（自包含）：cangjie-skill v2.5.0 @ a28de55 ｜ dsh v4.9.26 ｜ svg-diagram c30c9e3 ｜ html-css-to-image v0.4.0 源码快照
 ├── tests/                  test_*.py 合同/回归/闸门 e2e（unittest discover，全临时目录隔离）+ COVERAGE.md 映射与原创合成 fixtures
@@ -51,7 +51,7 @@ Codex 若显示插件命名空间，按 `/skills` 中的完整名称调用，例
 
 判态口径：新整书路径先完成思想/叙事来源与独立语义核查，适用的程序 Bundle 再过原四闸；构建私有候选后实跑回答并独立评审，用户口吻审阅完成才发布原候选。待运行/待复核不得写通过。四闸全绿只放行程序依赖编译，不能证明整书思想与口吻已验收。程序红项沿原映射回炉；思想、表达或范例红项定向修对应来源。完整流程见 [README.md](README.md) 与 `skills/book-workflow/SKILL.md`。
 
-0.5 新试用线按 `skills/book-workflow/references/production.md`：`bridge/production.py` 负责任务执行与状态，`distill_skill.py` 构建按用途的单入口包，`production_eval.py` 留真实应用与独立评审，`skill_portfolio.py` 交付被测原包和中立清单。`books/<slug>/pipeline/state.json` 是新线状态源；不覆盖旧 `PIPELINE_STATE.md`，不把试用通过当成正式分身通过。全文读取必需，逐字锚点在新线可选。旧素材实验脚本保留兼容，不作为 Skill 产线完成证据。
+0.6 试用线（兼容 0.5.0/0.5.2 旧任务）按 `skills/book-workflow/references/production.md`，默认使用 `skills/book-workflow/references/production-modules-v2.json`（`production-modules.json` 冻结保兼容）：`bridge/production.py` 负责任务执行、分块、双轨增量复核与状态，`production_lint.py` 负责零模型调用前置质量闸门，`production_host_ops.py` 提供官方宿主协助批量领取/试校验/回收/续租协议，`distill_skill.py` 构建按用途的单入口包，`production_eval.py` 留真实应用预检、并发评测与独立评审，`skill_portfolio.py` 交付被测原包和中立清单，`eval_preflight.py` 为 L3 评测提供独立静态覆盖预检（不改 `LEGACY_ENGINE`）。`books/<slug>/pipeline/state.json` 是新线状态源；不覆盖旧 `PIPELINE_STATE.md`，不把试用通过或笔记导出当成正式分身通过。全文读取必需，逐字锚点在新线可选。旧素材实验脚本保留兼容，不作为 Skill 产线完成证据。
 
 ## 维护纪律
 
@@ -71,4 +71,4 @@ Codex 若显示插件命名空间，按 `/skills` 中的完整名称调用，例
 
 ## 私有内容（硬约束）
 
-书稿原文、蒸馏产物与审计任务是使用数据，**不进远端仓库**：`books/`、`.work/`、`.venv/`、`tools/`、`.dsh/`、`.zcode/plans/` 已在 `.gitignore`/`.zcodeignore` 忽略（tools/.dsh 可由 bootstrap 重建；.zcode/plans 为本机会话过程产物）。
+书稿原文、蒸馏产物、已安装到项目中的蒸馏 Skill 与审计任务是使用数据，**不进远端仓库**：`books/`、`.work/`、`.venv/`、`tools/`、`.dsh/`、`.zcode/plans/` 以及 `.agents/skills/`、`.claude/skills/`、`.grok/skills/`、`skills/`、`.zcode/skills/` 下除插件自身四个技能（`book`、`book-audit`、`book-diagram`、`book-workflow`）之外的全部已安装 Skill 均已在 `.gitignore`/`.zcodeignore` 忽略，并由 `.githooks/pre-commit` 兜底拦截（tools/.dsh 可由 bootstrap 重建；.zcode/plans 为本机会话过程产物）。

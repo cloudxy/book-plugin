@@ -23,6 +23,8 @@ from production_common import atomic_json, locked, strings
 
 LEDGER = "workflow-experience/1"
 SCOPES = ("book", "genre", "global")
+MODULE_SCHEMAS = frozenset({"stage-modules/1", "stage-modules/2"})
+PYTHON_KINDS = frozenset({"build", "audit", "ledger"})
 
 
 def propose(base, feedback, command, out):
@@ -32,7 +34,7 @@ def propose(base, feedback, command, out):
     out.mkdir(parents=True)
     prompts = read_json(base)
     evidence = read_json(feedback)
-    if prompts.get("schema_version") == "stage-modules/1":
+    if prompts.get("schema_version") in MODULE_SCHEMAS:
         return _propose_module(prompts, evidence, command, out, base)
     packet = {"instruction": "根据可观察失败，只提出一个阶段指令的最小修订。返回JSON stage:read|merge|synthesize|review,instruction:完整新指令,rationale:与具体失败对应的原因。保留阶段输出结构和来源/范围/独立性约束，不放入试题答案、书稿或私人事实，不改变模型参数。没有有依据的改法时 stage:none,instruction:空字符串,rationale:原因。", "stage_instructions": prompts, "feedback": evidence}
     response = invoke(command, packet, out, "proposal.json")
@@ -51,8 +53,17 @@ def propose(base, feedback, command, out):
 
 
 def _propose_module(modules, evidence, command, out, base):
-    editable = {k: {f: v[f] for f in ("version", "contract", "instruction", "examples", "failure_handling")}
-                for k, v in modules["modules"].items() if v.get("instruction")}
+    editable = {
+        k: {
+            "version": v["version"],
+            "contract": v.get("contract", {}),
+            "instruction": v["instruction"],
+            "examples": v.get("examples", []),
+            "failure_handling": v.get("failure_handling", []),
+        }
+        for k, v in modules["modules"].items()
+        if v.get("instruction")
+    }
     packet = {"instruction": ("根据可观察、已归因到阶段的失败，只修改一个阶段模块的一处：change 取 instruction（给出完整新指令）、"
                               "example（新增一个原创合成教学示例 {situation,good,bad,why}）或 failure_handling（新增一条 {signal,action}）。"
                               "返回JSON stage, change, instruction（不改时为空字符串）, example（不用时为null）, failure_handling（不用时为null）, rationale。"
@@ -74,12 +85,12 @@ def _propose_module(modules, evidence, command, out, base):
             item = result.get("example") or {}
             for field in ("situation", "good", "bad", "why"):
                 text(item.get(field), f"example.{field}")
-            module["examples"].append({f: item[f] for f in ("situation", "good", "bad", "why")})
+            module.setdefault("examples", []).append({f: item[f] for f in ("situation", "good", "bad", "why")})
         else:
             item = result.get("failure_handling") or {}
             for field in ("signal", "action"):
                 text(item.get(field), f"failure_handling.{field}")
-            module["failure_handling"].append({f: item[f] for f in ("signal", "action")})
+            module.setdefault("failure_handling", []).append({f: item[f] for f in ("signal", "action")})
         tag = digest(module)[:8]
         module["version"] = f"{module['version'].split('+')[0]}+cand-{tag}"
         candidate["version"] = f"{modules['version'].split('+')[0]}+cand-{tag}"
@@ -125,9 +136,13 @@ def compare(baseline, candidate, baseline_eval, candidate_eval, split, out=None)
     if not same_sources or old["product"] != new["product"] or a["suite_sha256"] != b["suite_sha256"]:
         raise ContractError("comparison requires same source, task scope and suite")
     def executors(root, state):
-        return sorted({(e["executor"]["host"], e["executor"]["model"]) for t in state["tasks"].values()
-                       if t.get("output") and t["kind"] != "build" and t.get("mode") != "python" and t["kind"] not in {"audit", "ledger"}
-                       for e in [read_json(Path(root) / t["output"])]})
+        return sorted({
+            (e["executor"]["host"], e["executor"]["model"])
+            for t in state["tasks"].values()
+            if t.get("output") and t.get("mode") != "python" and t.get("kind") not in PYTHON_KINDS
+            for e in [read_json(Path(root) / t["output"])]
+            if e.get("executor", {}).get("host") != "python"
+        })
     if executors(baseline, old) != executors(candidate, new):
         raise ContractError("different host/model conditions cannot establish workflow improvement")
     scores_a = {x["id"]: x["scores"] for x in a["cases"]}

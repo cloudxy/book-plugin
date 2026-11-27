@@ -1,8 +1,8 @@
 # book-workflow
 
-book-workflow 0.5.2 沿两条主线工作：**蒸馏**完整阅读书籍或人物材料，按用途生成知识、思想、叙事或表达 Skill；**编排与调度**管理任务依赖、并发、上下文、预算、恢复和定向返修。使用现有模型，不训练模型参数。交付可迁移的被测原包及中立组合清单，写作侧自行调用和组合。
+book-workflow 0.6.0 沿两条主线工作：**蒸馏**完整阅读书籍或人物材料，按用途生成知识、思想、叙事或表达 Skill；**编排与调度**管理任务依赖、并发、上下文、预算、恢复和定向返修。使用现有模型，不训练模型参数。交付可迁移的被测原包及中立组合清单，写作侧自行调用和组合。
 
-新任务按用途进入0.5试用生产线；正式作者分身、现有 book-skill/1、book-skill/2 和程序四闸继续保持原合同，不因版本更新自动升格。源文全文进入阅读任务，逐字摘引可选；内容哈希不能证明模型已理解。人物包注明材料范围与时期，知识包不强制作者口吻。新生产入口见 [蒸馏与调度操作说明](skills/book-workflow/references/production.md)。
+新任务按用途进入 0.6 试用生产线（兼容 0.5.0/0.5.2 已开跑任务）；正式作者分身、现有 book-skill/1、book-skill/2 和程序四闸继续保持原合同，不因版本更新自动升格。源文全文进入阅读任务，逐字摘引可选；内容哈希不能证明模型已理解。人物包注明材料范围与时期，知识包不强制作者口吻。新生产入口见 [蒸馏与调度操作说明](skills/book-workflow/references/production.md)。
 
 日常提问默认运用已蒸馏的思想直接分析处境，形成原书未写过的解释、判断或建议；问原话、出处、情节或遇到实质来源疑点时再回源。思想核心和应用范例应展示这种运用，引用名句、拼接原文或只列不能推断的事项不算完成。
 
@@ -22,7 +22,7 @@ flowchart LR
 
 本仓库既是工作区，也是插件开发现场。共同源为 [cloudxy/book-plugin](https://github.com/cloudxy/book-plugin)，五端共用仓内源文件，改完开新会话刷新。接入、许可证与维护纪律见 [AGENTS.md](AGENTS.md)。
 
-0.5 CLI：`bridge/production.py init/run/status/sync/claim/collect/retry/policy/unblock`，以及 `evaluate/cycle/attach/repair/deliver/metrics/failures/record`；宿主命令通过私有 JSON argv 配置。`bridge/host_worker.py` 可调用现有 Codex CLI；无命令执行器时由当前宿主 claim/collect，明确为协助执行。构建完成后仍待实测：评测失败按归因退回阅读或综合定向返修，通过后 `deliver` 才导出已测 Skill 及组合清单；`metrics` 与 `record` 分项记录产能和交付证据。阶段模块、体裁模板与用途资产见 `skills/book-workflow/references/production-modules.json`。原 `l1_extract.py` / `export_portfolio.py` 保留为旧素材实验兼容，不是本次交付入口。
+0.6 CLI：`bridge/production.py init/run/status/sync/claim/collect/refit/release/prune-requests/fork/export-reading-notes/retry/policy/unblock`，以及 `evaluate/cycle/attach/repair/deliver/metrics/failures/record`；宿主命令通过私有 JSON argv 配置。`bridge/host_worker.py` 支持 `--adapter codex|claude|agy|custom`、`--binary`、`--model`、`--custom-cmd`；无命令执行器时由当前宿主通过 `claim --batch` / `collect --dir [--check]` / `refit`（`bridge/production_host_ops.py`）协助执行。确定性前置质量闸门由 `bridge/production_lint.py` 执行；L3 评测前静态覆盖预检由独立的 `bridge/eval_preflight.py` 提供（不修改正式引擎）。构建完成后仍待实测：评测开跑前经 `production_eval.py preflight` 静检，支持按用例并发与 quota 无损暂停续跑；失败按归因退回阅读或综合定向返修，通过后 `deliver` 才导出已测 Skill 及组合清单；`metrics` 与 `record` 分项记录产能和交付证据。默认阶段模块、体裁分块与用途资产见 `skills/book-workflow/references/production-modules-v2.json`（旧 `production-modules.json` 冻结保留以兼容 0.5.2 任务）。原 `l1_extract.py` / `export_portfolio.py` 保留为旧素材实验兼容，不是本次交付入口。
 
 ## 五端使用
 
@@ -51,20 +51,29 @@ flowchart LR
 
 ```text
 skills/book-workflow/
-  SKILL.md                         主运行合同
-  references/distill-thinking.md   思想、叙事、证据和范例的实际格式
-  references/evaluate-and-publish.md 真实回答、评审与发布协议
-commands/                          book、book-audit、book-diagram
+  SKILL.md                             主运行合同
+  references/production.md             0.6 蒸馏与编排调度操作说明
+  references/production-modules-v2.json 0.6.0 默认阶段模块（stage-modules/2；v1 冻结保留）
+  references/distill-thinking.md       思想、叙事、证据和范例的实际格式（正式路径）
+  references/evaluate-and-publish.md   真实回答、评审与发布协议（正式路径）
+commands/                              book、book-audit、book-diagram
 bridge/
-  thinking_audit.py                 逐字/结构核验及哈希绑定的语义评审
-  build_book_skill.py               candidate / verify / publish / procedures
-  eval_book_skill.py                prepare / collect / score-structural / report
-  book_skill_common.py              版本、输入与交付包合同
-  author_persona.py                 完整片段、作者习惯、路径联结与生成画像
-  cangjie_to_dsh.py                 程序桥接与逐字回源
-  run_audit.py                      原四闸及绑定输入的机器回执
-  check_diagrams.py                 SVG 引用与 lint
-  render_html_image.py              可选栅格出图
+  production.py / production_stages.py 0.6 产线编排、阶段模块、两阶段综合与双轨增量复核
+  production_lint.py                   确定性前置质量与溯源闸门（零模型调用）
+  production_host_ops.py               官方宿主批量领取、试校验、回收与休眠续租协议
+  production_eval.py / production_loop.py 试用实测预检、并发/暂停、归因返修与交付记录
+  host_worker.py                       多宿主 CLI 执行器（codex/claude/agy/custom）
+  eval_preflight.py                    L3 评测开跑前独立静态覆盖预检（不改 LEGACY_ENGINE）
+  distill_skill.py / skill_portfolio.py 按用途单入口构建与中立组合清单
+  thinking_audit.py                    逐字/结构核验及哈希绑定的语义评审（正式路径）
+  build_book_skill.py                  candidate / verify / publish / procedures（正式路径）
+  eval_book_skill.py                   prepare / collect / score-structural / report（正式路径）
+  book_skill_common.py                 版本、输入与交付包合同
+  author_persona.py                    完整片段、作者习惯、路径联结与生成画像
+  cangjie_to_dsh.py                    程序桥接与逐字回源
+  run_audit.py                         原四闸及绑定输入的机器回执
+  check_diagrams.py                    SVG 引用与 lint
+  render_html_image.py                 可选栅格出图
 scripts/bootstrap.py               按工作区自举，幂等
 tests/                             合同/回归/闸门 e2e（全临时目录隔离）、COVERAGE.md 映射与原创合成夹具
 docs/                              设计与验收方法，不作为技能加载
@@ -101,7 +110,7 @@ make e2e                 # unittest discover 全量：闸门 e2e + 思想/作者
                          # 合成测试不代表真人作者效果；测试架构见 docs/designs/testing/test-architecture.md
 ```
 
-依赖固定提交及发布渠道见 [`vendor/UPSTREAM.json`](vendor/UPSTREAM.json)，本次变更见 [0.5.2 更新记录](docs/releases/0.5.2.md)，依赖更新见 [0.5.1 记录](docs/releases/0.5.1.md)。HTML 客户端 0.4.0 是固定提交的源码快照，安装使用随包 wheel；自举会升级已安装的旧版。上游测试另需 `jsonschema`：
+依赖固定提交及发布渠道见 [`vendor/UPSTREAM.json`](vendor/UPSTREAM.json)，本次变更见 [0.6.0 更新记录](docs/releases/0.6.0.md)，前版变更见 [0.5.2 记录](docs/releases/0.5.2.md) 与 [0.5.1 记录](docs/releases/0.5.1.md)。HTML 客户端 0.4.0 是固定提交的源码快照，安装使用随包 wheel；自举会升级已安装的旧版。上游测试另需 `jsonschema`：
 
 ```bash
 .venv/bin/python -m pip install 'jsonschema>=4,<5'

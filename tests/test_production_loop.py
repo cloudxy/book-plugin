@@ -47,8 +47,8 @@ else:
                            for d in packet["dimensions"]},
             "hard_failures": [], "attribution": [{"stage": "read", "capabilities": ["conditional"],
                                                   "problem": "reversibility qualifier lost", "evidence": "Specify the conditions"}] if fail else []}
-calls = control / "calls"
-calls.write_text(str(int(calls.read_text()) + 1 if calls.exists() else 1))
+with open(control / "calls", "a", encoding="utf-8") as fh:
+    fh.write("1\n")
 print(json.dumps({"result": body, "executor": {"host": "fake-cli", "model": "none", "session_id": __import__("uuid").uuid4().hex},
                   "usage": {"input_tokens": 10, "output_tokens": 5}}))
 '''

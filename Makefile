@@ -2,7 +2,7 @@ PY := .venv/bin/python
 CANGJIE := vendor/cangjie-skill/scripts/cangjie.py
 SVG_LINT := vendor/svg-diagram/tools/svg-lint/bin/svg-lint.mjs
 
-.PHONY: doctor gates-selftest e2e thinking-test pipeline-test production-test vendor-test production-run production-status production-cycle production-metrics production-sync portfolio bridge audit compile thinking-audit candidate eval-report publish lint-svg new-book
+.PHONY: doctor gates-selftest e2e thinking-test pipeline-test production-test vendor-test production-run production-status production-cycle production-metrics production-sync production-claim-batch production-collect-dir production-refit production-release production-prune portfolio bridge audit compile thinking-audit candidate eval-preflight eval-report publish lint-svg new-book
 
 doctor: gates-selftest
 	@$(PY) $(CANGJIE) doctor
@@ -56,6 +56,26 @@ production-sync:
 	@test -n "$(RUN)" || (echo "用法: make production-sync RUN=books/<slug>/pipeline"; exit 2)
 	@$(PY) bridge/production.py sync --root "$(RUN)"
 
+production-claim-batch:
+	@test -n "$(RUN)" && test -n "$(OWNER)" || (echo "用法: make production-claim-batch RUN=books/<slug>/pipeline OWNER=<执行者> [BATCH=4] [KIND=read] [OUT=<目录>] [FORMAT=prompt|json]"; exit 2)
+	@$(PY) bridge/production.py claim --root "$(RUN)" --owner "$(OWNER)" --batch "$(if $(BATCH),$(BATCH),4)" $(if $(KIND),--kind "$(KIND)") $(if $(OUT),--out-dir "$(OUT)") $(if $(FORMAT),--format "$(FORMAT)")
+
+production-collect-dir:
+	@test -n "$(RUN)" && test -n "$(DIR)" || (echo "用法: make production-collect-dir RUN=books/<slug>/pipeline DIR=<host_ops目录> [CHECK=1] [HOST=assisted] [MODEL=<模型>]"; exit 2)
+	@$(PY) bridge/production.py collect --root "$(RUN)" --dir "$(DIR)" $(if $(CHECK),--check) $(if $(HOST),--executor-host "$(HOST)") $(if $(MODEL),--executor-model "$(MODEL)")
+
+production-refit:
+	@test -n "$(RUN)" && test -n "$(OUT)" && test -n "$(OWNER)" || (echo "用法: make production-refit RUN=books/<slug>/pipeline OUT=<host_ops目录> OWNER=<执行者> [CHECK=1] [HOST=assisted] [MODEL=<模型>]"; exit 2)
+	@$(PY) bridge/production.py refit --root "$(RUN)" --out-dir "$(OUT)" --owner "$(OWNER)" $(if $(CHECK),--check) $(if $(HOST),--executor-host "$(HOST)") $(if $(MODEL),--executor-model "$(MODEL)")
+
+production-release:
+	@test -n "$(RUN)" || (echo "用法: make production-release RUN=books/<slug>/pipeline [OWNER=<执行者>] [TASK=<task_id>]"; exit 2)
+	@$(PY) bridge/production.py release --root "$(RUN)" $(if $(OWNER),--owner "$(OWNER)") $(if $(TASK),--task "$(TASK)")
+
+production-prune:
+	@test -n "$(RUN)" || (echo "用法: make production-prune RUN=books/<slug>/pipeline"; exit 2)
+	@$(PY) bridge/production.py prune-requests --root "$(RUN)"
+
 portfolio:
 	@test -n "$(OUT)" || (echo "用法: make portfolio OUT=<独立交付目录>"; exit 2)
 	@$(PY) bridge/skill_portfolio.py export --ws "$(CURDIR)" --out "$(OUT)"
@@ -85,6 +105,13 @@ thinking-audit:
 candidate:
 	@test -n "$(BOOK)" && test -n "$(SRC)" || (echo "用法: make candidate BOOK=books/<slug> SRC=<原文> [REVIEW=<独立评审.json>]"; exit 2)
 	@$(PY) bridge/build_book_skill.py candidate --book-dir "$(BOOK)" --source "$(SRC)" --ws "$(CURDIR)" $(if $(REVIEW),--review "$(REVIEW)") $(if $(TASK),--task "$(TASK)")
+
+eval-preflight:
+	@test -n "$(CANDIDATE)" && test -n "$(SUITE)" || (echo "用法: make eval-preflight CANDIDATE=<候选目录> SUITE=<suite.json|cases.yaml> [PRODUCTION=<产线目录>] [MODE=acceptance|diagnostic]"; exit 2)
+	@case "$(SUITE)" in \
+		*.json) $(PY) bridge/production_eval.py preflight --candidate "$(CANDIDATE)" --suite "$(SUITE)" $(if $(PRODUCTION),--production "$(PRODUCTION)") ;; \
+		*) $(PY) bridge/eval_preflight.py --candidate "$(CANDIDATE)" --suite "$(SUITE)" $(if $(MODE),--mode "$(MODE)") ;; \
+	esac
 
 eval-report:
 	@test -n "$(RUN)" || (echo "用法: make eval-report RUN=<评测目录>"; exit 2)

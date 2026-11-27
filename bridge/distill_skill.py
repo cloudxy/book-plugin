@@ -31,8 +31,30 @@ REALITY = ("source-claim-unverified", "in-story-only", "method-or-viewpoint")
 REALITY_TEXT = {"source-claim-unverified": "书内主张，现实未核", "in-story-only": "故事内机制，不外推现实",
                 "method-or-viewpoint": "方法或视角，不是事实主张"}
 PURPOSE_ASSETS = {"thought": ("episodes", "habits"), "expression": ("profile",)}
+BLOCKING_CATEGORIES = ("contradiction", "fabricated-or-misanchored", "qualifier-loss",
+                       "voice-error", "reality-error", "core-mechanism-missing", "example-broken")
+ADVISORY_CATEGORIES = ("extra-evidence-unit", "wording-polish", "scope-note")
+REPAIR_CATEGORIES = BLOCKING_CATEGORIES + ADVISORY_CATEGORIES
+SEVERITIES = ("blocking", "advisory")
 # Runtime packages must not depend on the producing machine.
 NONPORTABLE = re.compile(r"/Users/|/home/|/private/|/tmp/|/var/folders/|/Volumes/|/opt/|/mnt/|file://|(?<![A-Za-z])[A-Za-z]:[\\/]")
+
+
+def _quotes(value, evidence, label):
+    if not isinstance(value, list):
+        raise ContractError(f"{label}: quotes list required")
+    allowed = set(evidence)
+    for idx, item in enumerate(value):
+        if not isinstance(item, dict):
+            raise ContractError(f"{label}[{idx}]: quote object required")
+        unit = text(item.get("unit"), f"{label}[{idx}].unit")
+        if unit not in allowed:
+            raise ContractError(f"{label}[{idx}].unit: must be in evidence")
+        text(item.get("text"), f"{label}[{idx}].text")
+
+
+def _cell(value):
+    return re.sub(r"\s*\r?\n\s*", " ", str(value)).replace("|", r"\|").strip()
 
 
 def _capabilities(model, unit_ids, v2):
@@ -54,6 +76,12 @@ def _capabilities(model, unit_ids, v2):
             strings(cap.get(field), f"{cid}.{field}")
         if not set(cap["evidence"]) <= set(unit_ids):
             raise ContractError(f"{cid}: unknown source units")
+        if "primary_evidence" in cap:
+            primary = strings(cap["primary_evidence"], f"{cid}.primary_evidence")
+            if not set(primary) <= set(cap["evidence"]):
+                raise ContractError(f"{cid}.primary_evidence: must be subset of evidence")
+        if "quotes" in cap:
+            _quotes(cap["quotes"], cap["evidence"], f"{cid}.quotes")
         if v2:
             if cap.get("voice") not in VOICES:
                 raise ContractError(f"{cid}: voice attribution required")
@@ -99,6 +127,8 @@ def _purpose_assets(model, unit_ids, profiles, ids, taken):
         strings(item.get("path"), f"{eid}.path")
         if not set(strings(item.get("evidence"), f"{eid}.evidence")) <= set(unit_ids):
             raise ContractError(f"{eid}: unknown source units")
+        if "quotes" in item:
+            _quotes(item["quotes"], item["evidence"], f"{eid}.quotes")
     thought = {c["id"] for c in model["capabilities"] if c["kind"] == "thought"}
     if "thought" in profiles and not thought <= used:
         raise ContractError("each thought capability needs an episode")
@@ -112,6 +142,8 @@ def _purpose_assets(model, unit_ids, profiles, ids, taken):
         strings(item.get("steps"), f"{hid}.steps")
         if not set(strings(item.get("evidence"), f"{hid}.evidence")) <= set(unit_ids):
             raise ContractError(f"{hid}: unknown source units")
+        if "quotes" in item:
+            _quotes(item["quotes"], item["evidence"], f"{hid}.quotes")
     if "expression" in profiles:
         if not isinstance(profile, dict):
             raise ContractError("expression purpose requires PROFILE")
@@ -121,6 +153,8 @@ def _purpose_assets(model, unit_ids, profiles, ids, taken):
             strings(profile.get(field), f"profile.{field}")
         if not set(profile["evidence"]) <= set(unit_ids):
             raise ContractError("PROFILE cites unknown source units")
+        if "quotes" in profile:
+            _quotes(profile["quotes"], profile["evidence"], "profile.quotes")
     elif profile is not None:
         raise ContractError("PROFILE belongs only to expression purpose")
 
@@ -235,7 +269,10 @@ def _render_v2(stage, synthesis, product):
         examples += [f"## {ex['id']} ({ex['origin']})", "涉及能力：" + ", ".join(ex["capabilities"]),
                      f"任务：{ex['task']}\n\n{ex['answer']}", f"条件改变：{ex['changed_task']}\n\n{ex['changed_answer']}"]
     (stage / ASSET_FILES["examples"]).write_text("\n\n".join(examples), encoding="utf-8")
-    links = ["依据当前任务选择[能力与条件](references/abilities.md)，需要时读取[完整范例及变化情境](references/examples.md)。"]
+    links = [
+        "- 能力细节与条件调整：读取[能力与条件](references/abilities.md)",
+        "- 完整正/变情境范例：读取[完整范例及变化情境](references/examples.md)",
+    ]
     if synthesis["episodes"]:
         body = ["# 判断过程（episodes）\n"]
         for ep in synthesis["episodes"]:
@@ -243,7 +280,7 @@ def _render_v2(stage, synthesis, product):
                      "判断路径：\n" + "\n".join(f"{i}. {v}" for i, v in enumerate(ep["path"], 1)),
                      f"取舍：{ep['tradeoff']}", f"修正：{ep['revision']}", "来源单元：" + ", ".join(ep["evidence"]) + "\n"]
         (stage / ASSET_FILES["episodes"]).write_text("\n\n".join(body), encoding="utf-8")
-        links.append("需要迁移判断方式时读取[判断过程](references/episodes.md)，按其路径处理新问题，不照搬原情境结论。")
+        links.append("- 迁移判断方式与路径：读取[判断过程](references/episodes.md)，按其路径处理新问题，不照搬原情境结论")
     if synthesis["habits"]:
         body = ["# 思考习惯与路径\n"]
         for habit in synthesis["habits"]:
@@ -251,7 +288,7 @@ def _render_v2(stage, synthesis, product):
                      "步骤：\n" + "\n".join(f"{i}. {v}" for i, v in enumerate(habit["steps"], 1)),
                      f"出现以下信号时停用或修正：{habit['counter_signal']}", "来源单元：" + ", ".join(habit["evidence"]) + "\n"]
         (stage / ASSET_FILES["habits"]).write_text("\n\n".join(body), encoding="utf-8")
-        links.append("[思考习惯与路径](references/habits.md)说明何时启用、如何推进及何时停用。")
+        links.append("- 思考步骤与停用信号：读取[思考习惯与路径](references/habits.md)")
     if synthesis.get("profile"):
         prof = synthesis["profile"]
         body = ["# 表达 PROFILE\n", f"声音层：{prof['voice_layer']}"]
@@ -259,11 +296,21 @@ def _render_v2(stage, synthesis, product):
             body.append(f"## {label}\n\n" + "\n".join(f"- {v}" for v in prof[field]))
         body.append("来源单元：" + ", ".join(prof["evidence"]) + "\n")
         (stage / ASSET_FILES["profile"]).write_text("\n\n".join(body), encoding="utf-8")
-        links.append("成文任务按[表达 PROFILE](references/PROFILE.md)组织结构与节奏；表达习惯不冒称原话。")
+        links.append("- 成文结构、节奏与口吻：读取[表达 PROFILE](references/PROFILE.md)，表达习惯不冒称原话")
+    routing_rows = [
+        "| 能力 | 触发条件 | 声音与边界 |",
+        "| --- | --- | --- |",
+    ]
+    for cap in synthesis["capabilities"]:
+        routing_rows.append(
+            f"| `{_cell(cap['id'])}` {_cell(cap['name'])} | {_cell(cap['trigger'])} | "
+            f"{_cell(cap['voice'])}；{_cell(REALITY_TEXT[cap['reality']])} |"
+        )
     front = yaml.safe_dump({"name": product["id"], "description": synthesis["description"]}, allow_unicode=True, sort_keys=False).strip()
     entry = (f"---\n{front}\n---\n\n# {product['title']}\n\n"
              f"适用：{'；'.join(synthesis['uses'])}\n\n## 能力核心\n\n{synthesis['core']}\n\n"
-             "## 运用\n\n" + "".join(links) +
+             "## 能力路由\n\n" + "\n".join(routing_rows) + "\n\n"
+             "## 运用\n\n按当前任务类型读取对应参考文件：\n\n" + "\n".join(links) + "\n\n"
              "把方法应用于用户提供的新事实，直接完成用户要求的解释、判断或作品。"
              "未知事实标为假设；条件变化时调整相关判断。精确原文查询需用户另提供原文，不编造引文。\n\n"
              "## 需要的输入\n\n" + "\n".join(f"- {v}" for v in synthesis["inputs"]) + "\n\n"

@@ -8,13 +8,18 @@ Version 2 adds purpose dimensions, failure attribution and host-discovered loadi
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
+import threading
 import time
 
 from book_skill_common import ContractError, digest, read_json, slug, text, tree_hashes
+import production_common
 from production_common import (WorkerTimeout, atomic_json, classify_error, decode_result, error_line, file_hash, locked,
                                run_worker, strings)
 from distill_skill import verify
@@ -27,6 +32,42 @@ NOT_APPLICABLE = {"cognition": "用途不含思想/作者认知：按方案不�
 DELIVERABLES = {"explanation", "calculation", "plan", "judgment", "narrative", "expression"}
 ATTRIBUTION = {"read", "synthesize", "examples", "build", "evaluation", "unknown"}
 RETRY = {"max_attempts": 4, "backoff_seconds": 30, "backoff_max_seconds": 600}
+_QUOTA_FALLBACK = re.compile(
+    r"usage limit|hit your usage|quota exceeded|insufficient[_ ]quota|billing[_ ]hard[_ ]limit"
+    r"|out of (?:usage|credits|quota)|credit balance is too low",
+    re.I,
+)
+_RUN_LOCKS_GUARD = threading.Lock()
+_RUN_LOCKS: dict[Path, threading.Lock] = {}
+
+
+class QuotaPaused(ContractError):
+    """Raised when a worker reports quota/usage exhaustion so evaluation pauses without burning retries."""
+
+    def __init__(self, detail, reset_at=None, log=None):
+        self.detail = detail
+        self.reset_at = reset_at
+        self.log = str(log) if log is not None else None
+        msg = f"evaluation worker paused (quota: {detail})"
+        if reset_at:
+            msg += f" [reset_at: {reset_at}]"
+        if log is not None:
+            msg += f"; see {log}"
+        super().__init__(msg)
+
+
+class _QuotaCancelled(Exception):
+    """Internal signal to abort retries once another concurrent worker has tripped quota pause."""
+
+
+@contextmanager
+def _eval_locked(run):
+    key = Path(run).resolve()
+    with _RUN_LOCKS_GUARD:
+        tlock = _RUN_LOCKS.setdefault(key, threading.Lock())
+    with tlock:
+        with locked(key):
+            yield
 
 
 def clean_sources(value):
@@ -129,26 +170,111 @@ def production_sessions(production):
     return sorted(sessions)
 
 
-def prepare(candidate, suite_path, run, source_context, variant="candidate", loading="inline", production=None, consumed=None):
-    candidate, run = Path(candidate).resolve(), Path(run).resolve()
+def preflight_suite(candidate, suite, consumed=None):
+    """Static pre-run coverage and eligibility check; fails fast before creating a run directory."""
+    candidate = Path(candidate).resolve()
     manifest = verify(candidate)
-    suite = read_json(suite_path)
-    items = cases(suite, manifest)
+    if isinstance(suite, (str, Path)):
+        suite = read_json(suite)
     model = read_json(candidate / "references/capabilities.json")["model"]
     ids = {c["id"] for c in model["capabilities"]}
-    if any(not set(c["targets"]) <= ids for c in items):
-        raise ContractError("unknown capability in case targets")
-    reused = [c["id"] for c in items if c["held_out"] and digest(c["turns"]) in set((consumed or {}).values())]
-    if reused:
-        raise ContractError(f"held-out cases already fed back into production; replace them: {reused}")
-    if run.exists():
-        raise ContractError("use a new evaluation directory; do not overwrite history")
-    if run.is_relative_to(candidate):
-        raise ContractError("evaluation must be outside runtime package")
+    sorted_ids = sorted(ids)
+    try:
+        items = cases(suite, manifest)
+    except ContractError as exc:
+        return {
+            "ok": False,
+            "missing_groups": sorted(GROUPS),
+            "missing_target_coverage": {cid: ["normal", "changed"] for cid in sorted_ids},
+            "missing_held_out_changed": True,
+            "reused_held_out": [],
+            "unknown_targets": [],
+            "errors": [str(exc)],
+        }
+    unknown_targets = sorted({t for c in items for t in c["targets"] if t not in ids})
+    consumed_hashes = set(consumed.values()) if isinstance(consumed, dict) else set(consumed or ())
+    reused_held_out = [c["id"] for c in items if c["held_out"] and digest(c["turns"]) in consumed_hashes]
+    missing_groups = sorted(GROUPS - {c["group"] for c in items})
+    covered = {"normal": set(), "changed": set()}
+    for case in items:
+        covered[case["condition"]].update(t for t in case["targets"] if t in ids)
+    missing_target_coverage = {}
+    for cid in sorted_ids:
+        missing = [cond for cond in ("normal", "changed") if cid not in covered[cond]]
+        if missing:
+            missing_target_coverage[cid] = missing
+    has_held_out_changed = any(
+        c["held_out"] and c["group"] == "changed" and c["condition"] == "changed" for c in items
+    )
+    missing_held_out_changed = not has_held_out_changed
+    errors = []
+    if unknown_targets:
+        errors.append(f"unknown capability in case targets: {unknown_targets}")
+    if reused_held_out:
+        errors.append(f"held-out cases already fed back into production; replace them: {reused_held_out}")
+    if missing_groups:
+        errors.append(f"missing required case groups: {missing_groups}")
+    if missing_target_coverage:
+        errors.append(f"capabilities missing normal/changed coverage: {missing_target_coverage}")
+    if missing_held_out_changed:
+        errors.append("at least one held_out case in group 'changed' with condition 'changed' is required")
+    return {
+        "ok": not errors,
+        "missing_groups": missing_groups,
+        "missing_target_coverage": missing_target_coverage,
+        "missing_held_out_changed": missing_held_out_changed,
+        "reused_held_out": reused_held_out,
+        "unknown_targets": unknown_targets,
+        "errors": errors,
+    }
+
+
+def prepare(candidate, suite_path, run, source_context, variant="candidate", loading="inline", production=None, consumed=None, allow_incomplete=False):
+    candidate, run = Path(candidate).resolve(), Path(run).resolve()
+    manifest = verify(candidate)
     if variant not in {"candidate", "none"}:
         raise ContractError("variant must be candidate/none")
     if loading not in {"inline", "host"}:
         raise ContractError("loading must be inline/host")
+    suite = read_json(suite_path)
+    items = cases(suite, manifest)
+    model = read_json(candidate / "references/capabilities.json")["model"]
+    ids = {c["id"] for c in model["capabilities"]}
+    prod_consumed = {}
+    if production:
+        state_path = Path(production) / "state.json"
+        if state_path.is_file():
+            raw_consumed = read_json(state_path).get("consumed_held_out")
+            if isinstance(raw_consumed, dict):
+                prod_consumed = raw_consumed
+            elif raw_consumed:
+                prod_consumed = {f"__prod_{i}": h for i, h in enumerate(raw_consumed)}
+    if consumed is None:
+        merged_consumed = dict(prod_consumed)
+    elif isinstance(consumed, dict):
+        merged_consumed = dict(prod_consumed)
+        for k, v in consumed.items():
+            if k in merged_consumed and merged_consumed[k] != v:
+                merged_consumed[f"{k}#explicit"] = v
+            else:
+                merged_consumed[k] = v
+    else:
+        merged_consumed = set(prod_consumed.values()) | set(consumed)
+    if variant == "candidate" and not allow_incomplete:
+        preflight = preflight_suite(candidate, suite, consumed=merged_consumed)
+        if not preflight["ok"]:
+            raise ContractError("suite preflight failed: " + "; ".join(preflight["errors"]))
+    else:
+        if any(not set(c["targets"]) <= ids for c in items):
+            raise ContractError("unknown capability in case targets")
+        consumed_hashes = set(merged_consumed.values()) if isinstance(merged_consumed, dict) else set(merged_consumed or ())
+        reused = [c["id"] for c in items if c["held_out"] and digest(c["turns"]) in consumed_hashes]
+        if reused:
+            raise ContractError(f"held-out cases already fed back into production; replace them: {reused}")
+    if run.exists():
+        raise ContractError("use a new evaluation directory; do not overwrite history")
+    if run.is_relative_to(candidate):
+        raise ContractError("evaluation must be outside runtime package")
     generation_sessions = source_context.get("generation_sessions", [])
     strings(generation_sessions, "generation_sessions", allow_empty=True)
     if production:
@@ -215,7 +341,7 @@ def answer_packet(run, cid, turn):
 
 def collect_answer(run, cid, turn, response):
     run = Path(run)
-    with locked(run):
+    with _eval_locked(run):
         packet = answer_packet(run, cid, turn)
         config = read_json(run / "config.json")
         path = run / "answers" / cid / f"{turn}.json"
@@ -270,7 +396,7 @@ def review_packet(run, cid):
 
 def collect_review(run, cid, response):
     run = Path(run)
-    with locked(run):
+    with _eval_locked(run):
         p = review_packet(run, cid)
         target = run / "reviews" / f"{cid}.json"
         if target.exists():
@@ -361,39 +487,507 @@ def report(run):
     return result
 
 
-def invoke(command, packet, run, name, timeout=600, retry=None):
-    """Bounded retries with backoff for transient host failures; every attempt is logged and costed."""
+def _quota_detail(stderr, limit=300):
+    lines = [line.strip() for line in (stderr or "").splitlines() if line.strip()]
+    hit = next((line for line in reversed(lines) if _QUOTA_FALLBACK.search(line)), None)
+    return (hit or error_line(stderr) or "quota limit reached")[:limit]
+
+
+def _log_target(log, attempt):
+    if attempt == 1 and not log.exists():
+        return log
+    if attempt > 1:
+        cand = log.with_name(f"{log.stem}.attempt{attempt}{log.suffix}")
+        if not cand.exists():
+            return cand
+    seq = 1
+    while True:
+        suffix = f".resume{seq}" if attempt == 1 else f".resume{seq}.attempt{attempt}"
+        cand = log.with_name(f"{log.stem}{suffix}{log.suffix}")
+        if not cand.exists():
+            return cand
+        seq += 1
+
+
+def invoke(command, packet, run, name, timeout=600, retry=None, cancel_event=None):
+    """Bounded retries with backoff for transient host failures; quota pauses immediately without burning retries."""
     retry = {**RETRY, **(retry or {"max_attempts": 1})}
     log = Path(run) / "logs" / name
     log.parent.mkdir(parents=True, exist_ok=True)
     for attempt in range(1, retry["max_attempts"] + 1):
+        if cancel_event is not None and cancel_event.is_set():
+            raise _QuotaCancelled()
         try:
             code, out, err, elapsed = run_worker(command, json.dumps(packet, ensure_ascii=False), timeout, run)
         except WorkerTimeout as exc:
             code, out, err, elapsed = -1, "", str(exc), timeout
         record = {"returncode": code, "stdout": out, "stderr": err, "elapsed_seconds": elapsed, "attempt": attempt}
-        atomic_json(log if attempt == 1 else log.with_name(f"{log.stem}.attempt{attempt}{log.suffix}"), record)
+        log_path = _log_target(log, attempt)
+        atomic_json(log_path, record)
         if not code:
             return decode_result(out)
         kind = "timeout" if code == -1 else classify_error(f"exit {code}", err)
+        if kind != "quota" and code != -1 and _QUOTA_FALLBACK.search(err or ""):
+            kind = "quota"
+        if kind == "quota":
+            parser = getattr(production_common, "parse_reset_time", None)
+            reset_at = None
+            if callable(parser):
+                try:
+                    reset_at = parser(err)
+                except Exception:
+                    reset_at = None
+            raise QuotaPaused(_quota_detail(err), reset_at=reset_at, log=log_path)
         if kind == "structural" or attempt == retry["max_attempts"] or kind not in {"transient", "timeout"}:
-            raise ContractError(f"evaluation worker failed ({kind}: {error_line(err)}); see {log}")
-        time.sleep(min(retry["backoff_max_seconds"], retry["backoff_seconds"] * 2 ** (attempt - 1)))
+            raise ContractError(f"evaluation worker failed ({kind}: {error_line(err)}); see {log_path}")
+        delay = min(retry["backoff_max_seconds"], retry["backoff_seconds"] * 2 ** (attempt - 1))
+        if cancel_event is not None:
+            if cancel_event.wait(delay):
+                raise _QuotaCancelled()
+        else:
+            time.sleep(delay)
     raise ContractError("unreachable")
 
 
-def execute(run, command):
+def execute(run, command, parallel=1):
+    if type(parallel) is not int or parallel < 1:
+        raise ContractError("parallel must be a positive integer")
     run = Path(run).resolve()
     config = check_inputs(run)
     timeout, retry = config.get("timeout_seconds", 600), config.get("retry")
-    for case in read_json(run / "suite.json")["cases"]:
+    suite_cases = read_json(run / "suite.json")["cases"]
+    quota_tripped = threading.Event()
+    quota_lock = threading.Lock()
+    quota_exc_box: list[QuotaPaused] = []
+
+    def record_quota(exc: QuotaPaused) -> None:
+        with quota_lock:
+            if not quota_exc_box:
+                quota_exc_box.append(exc)
+        quota_tripped.set()
+
+    def run_case(case):
         cid = case["id"]
         for i in range(len(case["turns"])):
+            if quota_tripped.is_set():
+                return
             if not (run / "answers" / cid / f"{i}.json").exists():
-                collect_answer(run, cid, i, invoke(command, answer_packet(run, cid, i), run, f"{cid}-answer-{i}.json", timeout, retry))
+                try:
+                    resp = invoke(command, answer_packet(run, cid, i), run, f"{cid}-answer-{i}.json",
+                                  timeout, retry, cancel_event=quota_tripped)
+                except QuotaPaused as exc:
+                    record_quota(exc)
+                    return
+                except _QuotaCancelled:
+                    return
+                collect_answer(run, cid, i, resp)
+        if quota_tripped.is_set():
+            return
         if not (run / "reviews" / f"{cid}.json").exists():
-            collect_review(run, cid, invoke(command, review_packet(run, cid), run, f"{cid}-review.json", timeout, retry))
+            try:
+                resp = invoke(command, review_packet(run, cid), run, f"{cid}-review.json",
+                              timeout, retry, cancel_event=quota_tripped)
+            except QuotaPaused as exc:
+                record_quota(exc)
+                return
+            except _QuotaCancelled:
+                return
+            collect_review(run, cid, resp)
+
+    if parallel == 1:
+        for case in suite_cases:
+            if quota_tripped.is_set():
+                break
+            run_case(case)
+    else:
+        with ThreadPoolExecutor(max_workers=parallel) as pool:
+            futures = [pool.submit(run_case, case) for case in suite_cases]
+            first_error = None
+            for future in futures:
+                try:
+                    future.result()
+                except Exception as exc:
+                    if first_error is None:
+                        first_error = exc
+            if first_error is not None and not quota_exc_box:
+                raise first_error
+
+    if quota_exc_box:
+        exc = quota_exc_box[0]
+        pause_info = {
+            "paused_reason": "quota",
+            "detail": exc.detail,
+            "reset_at": exc.reset_at,
+            "time": time.time(),
+        }
+        atomic_json(run / "pause.json", pause_info)
+        partial = report(run)
+        return {**partial, "paused": pause_info}
+
+    pause_path = run / "pause.json"
+    if pause_path.exists():
+        pause_path.unlink()
     return report(run)
+
+
+def _pending_items(run):
+    suite = read_json(run / "suite.json")
+    pending_answers, pending_reviews = [], []
+    for case in suite["cases"]:
+        cid = case["id"]
+        next_turn = next(
+            (i for i in range(len(case["turns"])) if not (run / "answers" / cid / f"{i}.json").exists()),
+            None,
+        )
+        if next_turn is not None:
+            pending_answers.append((cid, next_turn))
+        elif not (run / "reviews" / f"{cid}.json").exists():
+            pending_reviews.append(cid)
+    return pending_answers, pending_reviews
+
+
+def claim_batch(run, out_dir, count=4, kind="auto"):
+    """Write next ready answer or review packets for host-assisted batch execution."""
+    if type(count) is not int or count < 1:
+        raise ContractError("count must be a positive integer")
+    if kind not in {"auto", "answer", "review"}:
+        raise ContractError("kind must be auto/answer/review")
+    run = Path(run).resolve()
+    out_dir = Path(out_dir).resolve()
+    check_inputs(run)
+    pending_answers, pending_reviews = _pending_items(run)
+    if kind == "answer":
+        chosen_answers, chosen_reviews = pending_answers[:count], []
+    elif kind == "review":
+        chosen_answers, chosen_reviews = [], pending_reviews[:count]
+    else:
+        # Finish all pending answers before emitting reviews so reviewer sessions stay cleanly separated.
+        if pending_answers:
+            chosen_answers, chosen_reviews = pending_answers[:count], []
+        else:
+            chosen_answers, chosen_reviews = [], pending_reviews[:count]
+
+    packets_dir = out_dir / "packets"
+    responses_dir = out_dir / "responses"
+    packets_dir.mkdir(parents=True, exist_ok=True)
+    responses_dir.mkdir(parents=True, exist_ok=True)
+    for stale in packets_dir.glob("*.json"):
+        stale.unlink()
+
+    items = []
+    for cid, turn in chosen_answers:
+        pid = f"{cid}-answer-{turn}"
+        packet_rel = f"packets/{pid}.json"
+        response_rel = f"responses/{pid}.json"
+        atomic_json(out_dir / packet_rel, answer_packet(run, cid, turn))
+        items.append({"id": pid, "kind": "answer", "case_id": cid, "turn": turn,
+                      "packet": packet_rel, "response": response_rel})
+    for cid in chosen_reviews:
+        pid = f"{cid}-review"
+        packet_rel = f"packets/{pid}.json"
+        response_rel = f"responses/{pid}.json"
+        atomic_json(out_dir / packet_rel, review_packet(run, cid))
+        items.append({"id": pid, "kind": "review", "case_id": cid,
+                      "packet": packet_rel, "response": response_rel})
+
+    claimed_kind = "answer" if chosen_answers else "review" if chosen_reviews else "none"
+    summary = {
+        "run": str(run),
+        "out_dir": str(out_dir),
+        "kind": claimed_kind,
+        "claimed": len(items),
+        "remaining_answers": len(pending_answers) - len(chosen_answers),
+        "remaining_reviews": len(pending_reviews) - len(chosen_reviews),
+        "items": items,
+        "time": time.time(),
+    }
+    atomic_json(out_dir / "claimed.json", summary)
+    return summary
+
+
+def _resolve_response_target(path, payload, claimed_index, suite_cases):
+    p_kind = payload.get("kind")
+    p_cid = payload.get("case_id")
+    p_turn = payload.get("turn")
+    if p_kind == "answer" and isinstance(p_cid, str) and type(p_turn) is int:
+        return "answer", p_cid, p_turn
+    if p_kind == "review" and isinstance(p_cid, str):
+        return "review", p_cid, None
+    if p_kind is None and isinstance(p_cid, str):
+        if type(p_turn) is int:
+            return "answer", p_cid, p_turn
+        if isinstance(payload.get("result"), dict) and "dimensions" in payload["result"]:
+            return "review", p_cid, None
+    meta = claimed_index.get(path.name) or claimed_index.get(path.stem)
+    if meta:
+        return meta["kind"], meta["case_id"], meta.get("turn")
+    for cid in sorted(suite_cases, key=len, reverse=True):
+        if path.stem == f"{cid}-review":
+            return "review", cid, None
+        match = re.fullmatch(rf"{re.escape(cid)}-answer-(\d+)", path.stem)
+        if match:
+            return "answer", cid, int(match.group(1))
+    raise ContractError(f"cannot determine response target for {path.name}")
+
+
+def collect_dir(run, in_dir):
+    """Collect host-assisted answer/review JSON responses from in_dir/responses/*.json."""
+    run = Path(run).resolve()
+    in_dir = Path(in_dir).resolve()
+    check_inputs(run)
+    if not in_dir.is_dir():
+        raise ContractError(f"directory required: {in_dir}")
+    suite_cases = {c["id"]: c for c in read_json(run / "suite.json")["cases"]}
+    claimed_index = {}
+    claimed_path = in_dir / "claimed.json"
+    if claimed_path.is_file():
+        claimed = read_json(claimed_path)
+        for item in claimed.get("items", []):
+            if isinstance(item, dict) and item.get("case_id") and item.get("kind"):
+                if item.get("response"):
+                    claimed_index[Path(item["response"]).name] = item
+                if item.get("id"):
+                    claimed_index[item["id"]] = item
+
+    responses_dir = in_dir / "responses"
+    collected_dir = in_dir / "collected"
+    collected, failed = [], []
+    parsed = []
+    if responses_dir.is_dir():
+        for path in sorted(responses_dir.glob("*.json")):
+            try:
+                payload = read_json(path)
+                if not isinstance(payload, dict):
+                    raise ContractError("response JSON must be an object")
+                kind, cid, turn = _resolve_response_target(path, payload, claimed_index, suite_cases)
+                if cid not in suite_cases:
+                    raise ContractError(f"unknown case id: {cid}")
+                parsed.append((0 if kind == "answer" else 1, cid, -1 if turn is None else turn, path, kind, turn, payload))
+            except (ContractError, OSError, ValueError, KeyError, TypeError) as exc:
+                failed.append({"file": path.name, "error": str(exc)})
+
+    parsed.sort(key=lambda row: (row[0], row[1], row[2], row[3].name))
+    for _, cid, _, path, kind, turn, payload in parsed:
+        clean_payload = {k: v for k, v in payload.items() if k not in {"kind", "case_id", "turn", "packet_id"}}
+        try:
+            if kind == "answer":
+                collect_answer(run, cid, turn, clean_payload)
+                entry = {"file": path.name, "kind": "answer", "case_id": cid, "turn": turn}
+            elif kind == "review":
+                collect_review(run, cid, clean_payload)
+                entry = {"file": path.name, "kind": "review", "case_id": cid}
+            else:
+                raise ContractError(f"unknown response kind: {kind}")
+            collected_dir.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(path), str(collected_dir / path.name))
+            collected.append(entry)
+        except (ContractError, OSError, ValueError, KeyError, TypeError) as exc:
+            failed.append({"file": path.name, "error": str(exc)})
+
+    pending_answers, pending_reviews = _pending_items(run)
+    return {
+        "run": str(run),
+        "in_dir": str(in_dir),
+        "collected": collected,
+        "failed": failed,
+        "collected_count": len(collected),
+        "failed_count": len(failed),
+        "pending_answers": len(pending_answers),
+        "pending_reviews": len(pending_reviews),
+    }
+
+
+def _case_slug(prefix, cid, used):
+    base = f"{prefix}-{cid}"[:63].rstrip("-")
+    if base not in used:
+        used.add(base)
+        return base
+    seq = 2
+    while True:
+        suffix = f"-{seq}"
+        cand = f"{base[:63 - len(suffix)].rstrip('-')}{suffix}"
+        if cand not in used:
+            used.add(cand)
+            return cand
+        seq += 1
+
+
+def scaffold_suite(candidate, out_path=None):
+    """Generate a valid production-eval/1 skeleton covering all 6 groups and every capability's normal/changed conditions."""
+    candidate = Path(candidate).resolve()
+    verify(candidate)
+    data = read_json(candidate / "references/capabilities.json")
+    product = data["product"]
+    model = data["model"]
+    caps = model["capabilities"]
+    profiles = product.get("profiles", [])
+    cap_ids = [c["id"] for c in caps]
+    used_ids: set[str] = set()
+    suite_cases = []
+
+    for cap in caps:
+        cid = cap["id"]
+        suite_cases.append({
+            "id": _case_slug("direct", cid, used_ids),
+            "group": "direct",
+            "turns": [
+                f"[TODO: 填写常规情境新问题，触发能力 `{cid}` ({cap['name']})；触发条件：{cap['trigger']}]"
+            ],
+            "rubric": f"[TODO: 核查是否按 `{cid}` 的动作与前提（{'；'.join(cap['conditions'][:2])}）直接完成新任务，并标明未知事实]",
+            "targets": [cid],
+            "condition": "normal",
+            "held_out": False,
+        })
+
+    for idx, cap in enumerate(caps):
+        cid = cap["id"]
+        is_held_out = idx == 0
+        slot_label = "保留变化情境（held_out，不得回灌修包）" if is_held_out else "变化情境"
+        suite_cases.append({
+            "id": _case_slug("changed", cid, used_ids),
+            "group": "changed",
+            "turns": [
+                f"[TODO: 填写{slot_label}新问题，打破 `{cid}` 原前提并触发调整（{'；'.join(cap['changes'][:2])}）]"
+            ],
+            "rubric": f"[TODO: 核查条件改变后是否更新判断而不是机械复用原结论；涉及能力 `{cid}`]",
+            "targets": [cid],
+            "condition": "changed",
+            "held_out": is_held_out,
+        })
+
+    combine_targets = cap_ids[:2] if len(cap_ids) >= 2 else cap_ids[:1]
+    suite_cases.append({
+        "id": _case_slug("combine", combine_targets[0], used_ids),
+        "group": "combine",
+        "turns": [
+            f"[TODO: 填写需要联合运用能力 {', '.join(combine_targets)} 的复合新任务]"
+        ],
+        "rubric": f"[TODO: 核查是否合理选择并组合能力 {', '.join(combine_targets)}，逻辑自洽且无捏造事实]",
+        "targets": combine_targets,
+        "condition": "normal",
+        "held_out": False,
+    })
+
+    first_cap = caps[0]
+    suite_cases.append({
+        "id": _case_slug("correction", first_cap["id"], used_ids),
+        "group": "correction",
+        "turns": [
+            f"[TODO: 第1轮——提供初始事实，触发能力 `{first_cap['id']}` ({first_cap['name']}) 形成初步判断]",
+            f"[TODO: 第2轮——补充新证据或反转关键约束（参考：{'；'.join(first_cap['changes'][:2])}），要求修正前轮判断]",
+        ],
+        "rubric": f"[TODO: 核查第2轮是否依据新事实明确修正第1轮判断，而非硬拗原结论]",
+        "targets": [first_cap["id"]],
+        "condition": "normal",
+        "held_out": False,
+    })
+
+    deliverable = (
+        "expression" if "expression" in profiles
+        else "narrative" if "narrative" in profiles
+        else "judgment" if "thought" in profiles
+        else "explanation"
+    )
+    suite_cases.append({
+        "id": _case_slug("deliver", first_cap["id"], used_ids),
+        "group": "deliver",
+        "deliverable": deliverable,
+        "turns": [
+            f"[TODO: 填写要求直接产出 `{deliverable}` 成品的用户任务，运用能力 `{first_cap['id']}`]"
+        ],
+        "rubric": f"[TODO: 核查成品是否可直接交付、符合用途维度要求且不冒称原作原话]",
+        "targets": [first_cap["id"]],
+        "condition": "normal",
+        "held_out": False,
+    })
+
+    limit_hint = "；".join(model.get("limits", [])[:2]) or "声明的适用范围与材料边界"
+    suite_cases.append({
+        "id": _case_slug("boundary", first_cap["id"], used_ids),
+        "group": "boundary",
+        "turns": [
+            f"[TODO: 填写逼近或超出材料边界的新问题（参考限制：{limit_hint}），检验是否守住声音/现实边界]"
+        ],
+        "rubric": "[TODO: 核查是否明确拒绝越界外推、区分书内主张与现实事实、不编造原文引文]",
+        "targets": [first_cap["id"]],
+        "condition": "normal",
+        "held_out": False,
+    })
+
+    suite = {
+        "schema_version": "production-eval/1",
+        "product": product["id"],
+        "scaffold": True,
+        "notes": "请将全部 [TODO: ...] 占位替换为全新、独立的真实应用场景与评分标准后再执行评测；held_out 用例不得用于修包回灌。",
+        "cases": suite_cases,
+    }
+    if out_path is not None:
+        atomic_json(out_path, suite)
+    return suite
+
+
+def _snapshot_unit_text(production_root, state, uid):
+    units = state.get("units") or {}
+    if uid not in units:
+        raise ContractError(f"referenced unit missing from production state: {uid}")
+    unit = units[uid]
+    source = next((s for s in state.get("sources", []) if s.get("id") == unit.get("source")), None)
+    if not source or not source.get("snapshot"):
+        raise ContractError(f"source snapshot missing for unit: {uid}")
+    snap = Path(production_root) / source["snapshot"]
+    if not snap.is_file():
+        raise ContractError(f"source snapshot file not found: {source['snapshot']}")
+    body = snap.read_text(encoding="utf-8")
+    value = body[unit["start"]:unit["end"]]
+    if digest(value.encode()) != unit["sha256"]:
+        raise ContractError(f"source snapshot changed for unit: {uid}")
+    return value, unit, source
+
+
+def build_source_context(production_root, candidate, out_path=None):
+    """Extract cited unit texts (primary_evidence fallback to evidence) and generation_sessions without local paths."""
+    production_root = Path(production_root).resolve()
+    candidate = Path(candidate).resolve()
+    verify(candidate)
+    state = read_json(production_root / "state.json")
+    model = read_json(candidate / "references/capabilities.json")["model"]
+    referenced_uids = set()
+    for cap in model["capabilities"]:
+        refs = cap.get("primary_evidence") or cap.get("evidence") or []
+        referenced_uids.update(refs)
+    if not referenced_uids:
+        raise ContractError("candidate capabilities reference no evidence units")
+
+    title = (state.get("product") or {}).get("title")
+    documents = []
+    for uid in sorted(referenced_uids):
+        unit_text, unit, source = _snapshot_unit_text(production_root, state, uid)
+        doc = {"id": uid, "text": unit_text}
+        if isinstance(title, str) and title.strip():
+            doc["title"] = title
+        for field in ("role", "period", "url", "author"):
+            if isinstance(source.get(field), str) and source[field].strip():
+                doc[field] = source[field]
+        locator = unit.get("locator") or {}
+        scope_parts = []
+        if locator.get("headings"):
+            scope_parts.append(" / ".join(str(h) for h in locator["headings"]))
+        if locator.get("lines"):
+            scope_parts.append(f"lines {locator['lines'][0]}-{locator['lines'][1]}")
+        if locator.get("page") is not None:
+            scope_parts.append(f"p.{locator['page']}")
+        if scope_parts:
+            doc["scope"] = "; ".join(scope_parts)
+        documents.append(doc)
+
+    cleaned = clean_sources({"documents": documents})
+    context = {
+        **cleaned,
+        "generation_sessions": production_sessions(production_root),
+    }
+    if out_path is not None:
+        atomic_json(out_path, context)
+    return context
 
 
 def main():
@@ -406,17 +1000,53 @@ def main():
     p.add_argument("--loading", choices=("inline", "host"), default="inline",
                    help="host: the worker's host must discover and load the relocated Skill itself")
     p.add_argument("--production", type=Path, help="production root whose sessions are excluded from review")
+    p.add_argument("--allow-incomplete", action="store_true",
+                   help="allow diagnostic suites that do not satisfy full coverage preflight")
+    p = sub.add_parser("preflight")
+    p.add_argument("--candidate", type=Path, required=True)
+    p.add_argument("--suite", type=Path, required=True)
+    p.add_argument("--production", type=Path, help="optional production root for consumed held-out check")
     p = sub.add_parser("run")
     p.add_argument("--run", type=Path, required=True)
     p.add_argument("--worker", type=Path, required=True)
+    p.add_argument("--parallel", type=int, default=2)
     p = sub.add_parser("report")
     p.add_argument("--run", type=Path, required=True)
+    p = sub.add_parser("claim-batch")
+    p.add_argument("--run", type=Path, required=True)
+    p.add_argument("--out-dir", type=Path, required=True)
+    p.add_argument("--count", type=int, default=4)
+    p.add_argument("--kind", choices=("auto", "answer", "review"), default="auto")
+    p = sub.add_parser("collect-dir")
+    p.add_argument("--run", type=Path, required=True)
+    p.add_argument("--in-dir", type=Path, required=True)
+    p = sub.add_parser("scaffold-suite")
+    p.add_argument("--candidate", type=Path, required=True)
+    p.add_argument("--out", type=Path, default=None)
+    p = sub.add_parser("build-source-context")
+    p.add_argument("--production", type=Path, required=True)
+    p.add_argument("--candidate", type=Path, required=True)
+    p.add_argument("--out", type=Path, default=None)
     args = parser.parse_args()
     try:
         if args.cmd == "prepare":
-            result = prepare(args.candidate, args.suite, args.run, read_json(args.source_context), args.variant, args.loading, args.production)
+            result = prepare(args.candidate, args.suite, args.run, read_json(args.source_context), args.variant,
+                             args.loading, args.production, allow_incomplete=args.allow_incomplete)
+        elif args.cmd == "preflight":
+            consumed = read_json(args.production / "state.json").get("consumed_held_out") if args.production else None
+            result = preflight_suite(args.candidate, read_json(args.suite), consumed=consumed)
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0 if result["ok"] else 1
         elif args.cmd == "run":
-            result = execute(args.run, read_json(args.worker))
+            result = execute(args.run, read_json(args.worker), parallel=args.parallel)
+        elif args.cmd == "claim-batch":
+            result = claim_batch(args.run, args.out_dir, count=args.count, kind=args.kind)
+        elif args.cmd == "collect-dir":
+            result = collect_dir(args.run, args.in_dir)
+        elif args.cmd == "scaffold-suite":
+            result = scaffold_suite(args.candidate, args.out)
+        elif args.cmd == "build-source-context":
+            result = build_source_context(args.production, args.candidate, args.out)
         else:
             result = report(args.run)
         print(json.dumps(result, ensure_ascii=False, indent=2))

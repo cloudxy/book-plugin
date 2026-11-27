@@ -51,7 +51,7 @@ class ProductionBase(unittest.TestCase):
         self.product = {"id": "synthetic", "object": "book", "title": "Synthetic", "period": "v1",
                         "purpose": "Contract tests", "profiles": list(self.profiles)}
         p.init(self.root, [{"path": str(self.src), "role": "synthetic", "period": "v1"}],
-               self.product, {"chunk_chars": 200, "merge_fanout": 2})
+               self.product, {"chunk_chars": 200, "merge_fanout": 2}, prompts=p.MODULES_V1)
 
     def finish(self, respond=result):
         drive(p, self.root, respond)
@@ -179,7 +179,7 @@ class ProductionContracts(ProductionBase):
 
     def test_module_change_invalidates_only_its_stage_and_downstream(self):
         self.finish()
-        modules = read_json(stages.MODULES)
+        modules = read_json(stages.MODULES_V1)
         modules["modules"]["synthesize"]["instruction"] += " Explicit change."
         modules["modules"]["synthesize"]["version"] = "synthesize/2+test"
         path = self.ws / "modules.json"

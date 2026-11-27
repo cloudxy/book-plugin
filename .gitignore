@@ -12,3 +12,23 @@ tools/
 .dsh/
 .tests/
 .zcode/plans/
+
+# ===== 蒸馏产出的已安装 Skill：仅保留插件自身的四个技能入口，其余全部忽略 =====
+.agents/skills/*
+!.agents/skills/book
+!.agents/skills/book-audit
+!.agents/skills/book-diagram
+!.agents/skills/book-workflow
+.claude/skills/*
+!.claude/skills/book-workflow
+.grok/skills/*
+!.grok/skills/book
+!.grok/skills/book-audit
+!.grok/skills/book-diagram
+!.grok/skills/book-workflow
+skills/*
+!skills/book/
+!skills/book-audit/
+!skills/book-diagram/
+!skills/book-workflow/
+.zcode/skills/

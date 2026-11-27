@@ -2,7 +2,7 @@
 name: book-workflow
 description: 蒸馏书籍、人物材料、长视频或播客，按用途生成可迁移的知识、思想、叙事或表达 Skill；编排全文阅读、综合、复核、实测和组合清单交付，支持批量、恢复与定向返修。保留正式作者分身和程序四闸路径。
 metadata:
-  book-workflow.version: "0.5.2"
+  book-workflow.version: "0.6.0"
   vendors: cangjie-skill v2.5.0 @ a28de55 ｜ dsh-distillation-director v4.9.26 ｜ svg-diagram @ c30c9e3 ｜ html-css-to-image v0.4.0 源码快照
 ---
 
@@ -26,7 +26,7 @@ python3 "$PLUGIN/scripts/bootstrap.py" "$WS"
 
 读取原文、书名/作者/版本/译者及用户目的；未知元信息如实登记，没有原文不凭记忆拆书。先检查 `books/<slug>/pipeline/state.json` 与旧 `PIPELINE_STATE.md`，分别按所属合同恢复，不自动迁移原任务。
 
-- 新书籍/人物任务以声明用途内可运行的试用 Skill 为默认交付，先读取 [0.5 蒸馏与调度](references/production.md)。走完整阅读、生成、独立来源复核、实际应用、迁移与组合清单；不能停在 L1 素材。普通试用与正式作者分身明确区分。
+- 新书籍/人物任务以声明用途内可运行的试用 Skill 为默认交付，先读取 [0.6 蒸馏与调度](references/production.md)（兼容 0.5.0/0.5.2 已开跑任务）。走完整阅读、生成、独立来源复核、实际应用、迁移与组合清单；不能停在 L1 素材。普通试用与正式作者分身明确区分。
 - 用户明确要求正式整书作者分身，或续跑已有 book-skill/2 任务时，执行下文正式路径；所有已有验收条件保留。
 - 用户明确只要原有程序 single/pack 时，使用下述程序路径；已有程序产物不静默迁移或改变原输出选择。
 - 旧书补升级时回读原文，新增思想、表达和范例，重建新候选；不能把全文切片或程序卡自动改名成思想模型。
@@ -35,7 +35,7 @@ python3 "$PLUGIN/scripts/bootstrap.py" "$WS"
 
 本地书稿、模型、完整回答和评审是使用数据，不进入远端仓库。
 
-以下第一至五节用于正式作者分身及旧合同。0.5 试用线的具体指令、来源定位、对象合同及回执以 [production.md](references/production.md) 为准：全文阅读必需，逐字摘引可选；哈希仅绑定输入，不能证明阅读或理解。只审计不得运行生成任务。
+以下第一至五节用于正式作者分身及旧合同。0.6 试用线（兼容 0.5.0/0.5.2 旧任务）的具体指令、来源定位、对象合同及回执以 [production.md](references/production.md) 为准：全文阅读必需，逐字摘引可选；哈希仅绑定输入，不能证明阅读或理解。只审计不得运行生成任务。
 
 ## 一 整书阅读与作者联合重建
 
